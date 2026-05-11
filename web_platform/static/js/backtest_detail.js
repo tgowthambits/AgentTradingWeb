@@ -163,6 +163,8 @@
   const tradeMarkersBySymbol = new Map();   // symbol -> Array<marker>
   const tradeOrderIds = new Set();          // order_ids whose closed-trade markers are already rendered
   const openEntryMarkers = new Map();       // symbol -> Map<orderId, marker>
+  const slRecoveryMarkers = new Map();      // symbol -> Map<key, marker> for SL-recovery activations
+  const slRecoverySeen = new Set();         // dedupe key "symbol|time|reset_no"
   const seededSymbols = new Set();          // symbols whose cached bars we already fetched
 
   let cells = [];                           // Array<Cell> - one per grid tile
@@ -251,9 +253,78 @@
   function buildMarkers(symbol) {
     const trades = tradeMarkersBySymbol.get(symbol) || [];
     const opens = openEntryMarkers.get(symbol);
-    const all = opens ? trades.concat(Array.from(opens.values())) : trades.slice();
+    const recoveries = slRecoveryMarkers.get(symbol);
+    let all = trades.slice();
+    if (opens) all = all.concat(Array.from(opens.values()));
+    if (recoveries) all = all.concat(Array.from(recoveries.values()));
     all.sort((a, b) => a.time - b.time);
     return all;
+  }
+
+  function ingestRecoveryEvents(symbol, events, isLongHint) {
+    if (!symbol || !Array.isArray(events) || !events.length) return false;
+    let map = slRecoveryMarkers.get(symbol);
+    if (!map) { map = new Map(); slRecoveryMarkers.set(symbol, map); }
+    let touched = false;
+    for (const ev of events) {
+      const ts = tsFromIso(ev && ev.time);
+      if (ts == null) continue;
+      const resetNo = Number(ev.reset_no || 0);
+      const key = `${ts}|${resetNo}`;
+      const seenKey = `${symbol}|${key}`;
+      if (slRecoverySeen.has(seenKey)) continue;
+      slRecoverySeen.add(seenKey);
+      const isLong = (ev.position_type || isLongHint || "").toString().toUpperCase() === "LONG";
+      const breachPrice = Number(ev.price || 0);
+      const stopPrice = Number(ev.stop_price || 0);
+      const obs = Number(ev.observe_seconds || 0);
+      const maxResets = Number(ev.max_resets || 0);
+      const text = `SL OBSERVE ${resetNo}/${maxResets || "?"} @ ₹${breachPrice.toFixed(2)} (SL ₹${stopPrice.toFixed(2)}, ${obs.toFixed(0)}s)`;
+      map.set(key, {
+        time: ts,
+        position: isLong ? "belowBar" : "aboveBar",
+        color: "#a855f7",
+        shape: "circle",
+        text,
+      });
+      touched = true;
+    }
+    return touched;
+  }
+
+  function syncRecoveryFromOpen(positions) {
+    if (!Array.isArray(positions)) return;
+    const touched = new Set();
+    for (const p of positions) {
+      if (!p || !p.symbol) continue;
+      const events = p.sl_recovery_events;
+      if (!Array.isArray(events) || !events.length) continue;
+      const isLong = (p.type || "").toUpperCase() === "LONG";
+      if (ingestRecoveryEvents(p.symbol, events, isLong ? "LONG" : "SHORT")) {
+        touched.add(p.symbol);
+      }
+    }
+    for (const sym of touched) {
+      const markers = buildMarkers(sym);
+      for (const c of cellsForSymbol(sym)) c.series.setMarkers(markers);
+    }
+  }
+
+  function syncRecoveryFromTrades(trades) {
+    if (!Array.isArray(trades) || !trades.length) return;
+    const touched = new Set();
+    for (const t of trades) {
+      if (!t || !t.symbol) continue;
+      const events = t.sl_recovery_events;
+      if (!Array.isArray(events) || !events.length) continue;
+      if (ingestRecoveryEvents(t.symbol, events, t.trade_type)) {
+        touched.add(t.symbol);
+      }
+    }
+    for (const sym of touched) {
+      const markers = buildMarkers(sym);
+      for (const c of cellsForSymbol(sym)) c.series.setMarkers(markers);
+    }
   }
 
   function redrawCell(cell) {
@@ -643,6 +714,7 @@
     const open = msg.open_positions || [];
     openCountEl.textContent = open.length;
     syncOpenEntryMarkers(open);
+    syncRecoveryFromOpen(open);
     if (open.length > 0) {
       openBody.innerHTML = open.map(p => {
         const unreal = Number(p.unrealized_pnl || 0);
@@ -668,6 +740,7 @@
     if (msg.new_trades && msg.new_trades.length) {
       appendTrades(msg.new_trades);
       addTradeMarkers(msg.new_trades);
+      syncRecoveryFromTrades(msg.new_trades);
     }
   }
 
@@ -702,6 +775,11 @@
         ? '<span class="badge badge-warning badge-xs">PAPER</span>'
         : '<span class="badge badge-ghost badge-xs">REAL</span>';
 
+      const resets = Number(t.sl_recovery_resets || 0);
+      const recoveryCell = resets > 0
+        ? `<span class="badge badge-warning badge-xs">${resets}</span>`
+        : `<span class="opacity-30">0</span>`;
+
       const tr = document.createElement("tr");
       tr.dataset.orderId = id;
       tr.innerHTML = `
@@ -717,6 +795,7 @@
         <td class="font-mono text-xs ${retCls}">${Number(t.return_pct).toFixed(2)}%</td>
         <td>${modeBadge}</td>
         <td class="text-xs opacity-60">${t.duration || ""}</td>
+        <td class="font-mono text-xs">${recoveryCell}</td>
         <td class="text-xs max-w-32 truncate opacity-60" title="${t.exit_reason || ""}">${t.exit_reason || ""}</td>`;
       tradesBody.appendChild(tr);
     }
@@ -840,6 +919,7 @@
       if (data.trades && data.trades.length) {
         appendTrades(data.trades);
         addTradeMarkers(data.trades);
+        syncRecoveryFromTrades(data.trades);
       }
     } catch (_) { /* ignore */ }
   }

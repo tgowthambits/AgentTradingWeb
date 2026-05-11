@@ -147,6 +147,19 @@ class SignalAnalyzer:
                 pass
             else:
                 return current_timestamp
+
+        # Fallback to 'time' epoch column (seconds/ms)
+        if 'time' in df.columns:
+            last_time = df['time'].iloc[-1]
+            try:
+                ts = float(last_time)
+                if ts > 10_000_000_000:
+                    ts = ts / 1000.0
+                current_timestamp = datetime.fromtimestamp(ts)
+            except:
+                pass
+            else:
+                return current_timestamp
         
         # Fallback to index if it's datetime-like
         if hasattr(df.index, '__len__') and len(df.index) > 0:

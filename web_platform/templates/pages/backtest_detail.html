@@ -216,6 +216,7 @@
             <th>Return %</th>
             <th>Mode</th>
             <th>Duration</th>
+            <th title="Stop-loss recovery resets that happened before exit">Recoveries</th>
             <th>Exit Reason</th>
           </tr>
         </thead>
@@ -234,10 +235,11 @@
             <td class="font-mono text-xs {% if t.return_pct >= 0 %}pnl-positive{% else %}pnl-negative{% endif %}">{{ t.return_pct|floatformat:2 }}%</td>
             <td>{% if t.is_paper %}<span class="badge badge-warning badge-xs">PAPER</span>{% else %}<span class="badge badge-ghost badge-xs">REAL</span>{% endif %}</td>
             <td class="text-xs opacity-60">{{ t.duration }}</td>
+            <td class="font-mono text-xs">{% if t.sl_recovery_resets %}<span class="badge badge-warning badge-xs">{{ t.sl_recovery_resets }}</span>{% else %}<span class="opacity-30">0</span>{% endif %}</td>
             <td class="text-xs max-w-32 truncate opacity-60" title="{{ t.exit_reason }}">{{ t.exit_reason }}</td>
           </tr>
           {% empty %}
-          <tr id="bt-trades-empty"><td colspan="13" class="text-center py-8 opacity-40">Waiting for trades...</td></tr>
+          <tr id="bt-trades-empty"><td colspan="14" class="text-center py-8 opacity-40">Waiting for trades...</td></tr>
           {% endfor %}
         </tbody>
       </table>

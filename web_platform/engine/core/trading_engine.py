@@ -343,6 +343,16 @@ class TradingEngine:
                         current_timestamp = pd.to_datetime(last_date).to_pydatetime()
                 except:
                     pass
+            # Fallback to 'time' epoch column (seconds/ms)
+            elif 'time' in df.columns:
+                last_time = df['time'].iloc[-1]
+                try:
+                    ts = float(last_time)
+                    if ts > 10_000_000_000:
+                        ts = ts / 1000.0
+                    current_timestamp = datetime.fromtimestamp(ts)
+                except:
+                    pass
             # Fallback to index if it's datetime-like
             elif hasattr(df.index, '__len__') and len(df.index) > 0:
                 last_index = df.index[-1]
@@ -386,7 +396,10 @@ class TradingEngine:
                 
                 # Check for candle closure exit (configurable resolution, losing trades)
                 backtest_enabled = self.config.get('backtest', {}).get('enabled', False)
-                current_time = current_timestamp if backtest_enabled else datetime.now()
+                live_testing_enabled = bool(self.config.get('live_testing', {}).get('enabled', False))
+                # In simulated live-testing mode, use candle time from data so
+                # time-based exits/reasons reflect feed progression, not wall clock.
+                current_time = current_timestamp if (backtest_enabled or live_testing_enabled) else datetime.now()
                 
                 # Get candle closure exit configuration
                 candle_closure_config = self.config.get('risk_management', {}).get('candle_closure_exit', {})
@@ -980,6 +993,16 @@ class TradingEngine:
                         else:
                             final_quantity = max_position_size
                         print(f"   Adjusted to max_position_size: {final_quantity}")
+
+                # IMPORTANT: fixed-amount stop must be based on FINAL quantity.
+                # Quantity can change after initial stop calc (risk sizing / max
+                # position cap). Recompute so max loss remains max_loss_per_trade.
+                if stop_loss_method == 'fixed_amount':
+                    max_loss = stop_loss_config.get('max_loss_per_trade', 300)
+                    stop_loss = self.exit_manager.calculate_fixed_amount_stop(
+                        price, final_quantity, max_loss, position_type
+                    )
+                    max_loss_per_trade = max_loss
                 
                 # Calculate profit targets
                 profit_targets = self.exit_manager.calculate_profit_targets(
@@ -1130,10 +1153,22 @@ class TradingEngine:
         
         # Get max_loss_per_trade from config for fixed amount method
         max_loss_per_trade = None
+        # Optional hard ceiling on the *booked* loss. Distinct from
+        # max_loss_per_trade (which only sizes the stop). When None, the
+        # actual exit loss is shown as-is (no synthesis of a fake fill).
+        max_loss_per_trade_max = None
         if self.advanced_features:
             stop_loss_config = self.config.get('risk_management', {}).get('stop_loss', {})
             if stop_loss_config.get('method') == 'fixed_amount':
                 max_loss_per_trade = stop_loss_config.get('max_loss_per_trade', 300)
+            cap_max_raw = stop_loss_config.get('max_loss_per_trade_max', None)
+            if cap_max_raw is not None:
+                try:
+                    max_loss_per_trade_max = float(cap_max_raw)
+                    if max_loss_per_trade_max <= 0:
+                        max_loss_per_trade_max = None
+                except (TypeError, ValueError):
+                    max_loss_per_trade_max = None
         
         # Initialize candle closure tracking for this symbol (if candle closure exit is enabled)
         candle_closure_config = self.config.get('risk_management', {}).get('candle_closure_exit', {})
@@ -1183,7 +1218,8 @@ class TradingEngine:
             'initial_volatility': atr,
             'volatility_regime': volatility_regime,
             'paper_trade': is_paper_trade,
-            'max_loss_per_trade': max_loss_per_trade,  # Store for loss capping
+            'max_loss_per_trade': max_loss_per_trade,  # Used to size the stop
+            'max_loss_per_trade_max': max_loss_per_trade_max,  # Hard ceiling for booked loss (or None)
             'target_highs': {},  # Track highest price after each profit target (for LONG)
             'target_lows': {}  # Track lowest price after each profit target (for SHORT)
         }
@@ -1309,7 +1345,13 @@ class TradingEngine:
         
         # Store exit reason in position for UI access before position is removed
         position['last_exit_reason'] = reason
-        
+
+        # Carry SL recovery telemetry onto the closed order so the trade row
+        # can display the count and the chart can drop labels at observation
+        # start times.
+        order['sl_recovery_resets'] = int(position.get('sl_recovery_resets', 0) or 0)
+        order['sl_recovery_events'] = list(position.get('sl_recovery_events', []) or [])
+
         # Store highest and lowest prices for max/min profit calculation
         order['highest_price'] = position.get('highest_price', entry_price)
         order['lowest_price'] = position.get('lowest_price', entry_price)
@@ -1357,30 +1399,40 @@ class TradingEngine:
         else:  # SHORT
             pnl = (order_entry_price_for_pnl - price) * exit_quantity
         
-        # ENFORCE MAX LOSS CAP: If stop loss was hit and loss exceeds max, cap it
-        max_loss_per_trade = position.get('max_loss_per_trade')
-        if max_loss_per_trade is not None and pnl < 0:
-            # Check if this was a stop loss exit
-            if reason and ('stop loss' in reason.lower() or 'breakeven stop' in reason.lower()):
-                # Cap loss at max_loss_per_trade
-                if abs(pnl) > max_loss_per_trade:
-                    # Calculate exit price that results in exactly max_loss
-                    # CRITICAL: Always use order's entry_price
-                    order_entry_price_cap = order.get('entry_price', entry_price)
-                    if order['type'] == 'LONG':
-                        capped_exit_price = order_entry_price_cap - (max_loss_per_trade / exit_quantity)
-                    else:  # SHORT
-                        capped_exit_price = order_entry_price_cap + (max_loss_per_trade / exit_quantity)
-                    
-                    # Use capped exit price and recalculate PnL
-                    price = capped_exit_price
-                    if order['type'] == 'LONG':
-                        pnl = (price - order_entry_price_cap) * exit_quantity
-                    else:  # SHORT
-                        pnl = (order_entry_price_cap - price) * exit_quantity
-                    
-                    print(f"🛡️  LOSS CAPPED: Actual loss ₹{abs(pnl):.2f} exceeds max ₹{max_loss_per_trade:.2f}, capping at ₹{max_loss_per_trade:.2f}")
-        
+        # OPTIONAL HARD-CEILING CAP: only rewrites the booked loss if a hard
+        # ceiling is configured AND the actual loss exceeds it. Without a
+        # ceiling we leave the real exit price/PnL untouched so the trade row
+        # reflects what actually happened (no synthetic "-max" loss anymore).
+        max_loss_target = position.get('max_loss_per_trade')
+        max_loss_ceiling = position.get('max_loss_per_trade_max')
+        is_sl_exit = bool(reason and (
+            'stop loss' in reason.lower() or 'breakeven stop' in reason.lower()
+        ))
+        if (
+            max_loss_ceiling is not None
+            and pnl < 0
+            and is_sl_exit
+            and abs(pnl) > max_loss_ceiling
+        ):
+            order_entry_price_cap = order.get('entry_price', entry_price)
+            if order['type'] == 'LONG':
+                capped_exit_price = order_entry_price_cap - (max_loss_ceiling / exit_quantity)
+            else:  # SHORT
+                capped_exit_price = order_entry_price_cap + (max_loss_ceiling / exit_quantity)
+
+            actual_loss = abs(pnl)
+            price = capped_exit_price
+            if order['type'] == 'LONG':
+                pnl = (price - order_entry_price_cap) * exit_quantity
+            else:
+                pnl = (order_entry_price_cap - price) * exit_quantity
+
+            order['exit_price'] = price  # keep row internally consistent
+            print(
+                f"🛡️  LOSS CAPPED at hard ceiling ₹{max_loss_ceiling:.2f}: "
+                f"actual loss ₹{actual_loss:.2f} (target ₹{max_loss_target or 0:.2f})"
+            )
+
         order['pnl'] = pnl
         
         # Record cooldown timestamp when exiting on stop loss
@@ -1815,13 +1867,19 @@ class TradingEngine:
                 'max_profit': position.get('max_profit', 0.0),
                 'min_profit': position.get('min_profit', 0.0),
                 'avg_profit': position.get('avg_profit', 0.0),
-                'avg_loss': position.get('avg_loss', 0.0)
+                'avg_loss': position.get('avg_loss', 0.0),
+                'sl_recovery_resets': int(position.get('sl_recovery_resets', 0) or 0),
+                'sl_recovery_events': list(position.get('sl_recovery_events', []) or []),
             })
 
         df = pd.DataFrame(positions_list)
         
         # Desired column order
-        columns = ['order_id', 'symbol', 'type', 'quantity', 'entry_price', 'ltp', 'change_%', 'entry_time', 'max_profit', 'min_profit', 'avg_profit', 'avg_loss']
+        columns = [
+            'order_id', 'symbol', 'type', 'quantity', 'entry_price', 'ltp',
+            'change_%', 'entry_time', 'max_profit', 'min_profit',
+            'avg_profit', 'avg_loss', 'sl_recovery_resets', 'sl_recovery_events',
+        ]
         
         # Reorder df columns, only including those that exist in the DataFrame
         df_columns = [col for col in columns if col in df.columns]
@@ -1879,7 +1937,14 @@ class TradingEngine:
             columns.append('highest_price')
         if 'lowest_price' in df.columns:
             columns.append('lowest_price')
-        
+
+        # Stop-loss recovery telemetry (number of times observation reset before
+        # the trade actually exited, plus the per-breach event details).
+        if 'sl_recovery_resets' in df.columns:
+            columns.append('sl_recovery_resets')
+        if 'sl_recovery_events' in df.columns:
+            columns.append('sl_recovery_events')
+
         # Only include columns that exist in the dataframe
         available_columns = [c for c in columns if c in df.columns]
         return df[available_columns]

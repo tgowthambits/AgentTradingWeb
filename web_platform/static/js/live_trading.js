@@ -374,8 +374,11 @@
       let symMap = openMarkersBySymbol.get(sym);
       if (!symMap) { symMap = new Map(); openMarkersBySymbol.set(sym, symMap); }
       const isLong = (p.type || "").toUpperCase() === "LONG";
+      const existing = symMap.get(p.order_id);
+      // Keep the first marker timestamp fixed so the OPEN signal stays on the
+      // entry candle even if backend timestamp formatting drifts on later ticks.
       symMap.set(p.order_id, {
-        time: ts,
+        time: existing?.time ?? ts,
         position: isLong ? "belowBar" : "aboveBar",
         color: "#f59e0b",
         shape: isLong ? "arrowUp" : "arrowDown",
@@ -444,13 +447,13 @@
   }
   setState("idle");
 
-  form.addEventListener("submit", async (e) => {
-    e.preventDefault();
+  async function startSession() {
     btnStart.disabled = true;
 
     const symbolsRaw = document.getElementById("live-symbols").value.trim();
     const symbols = symbolsRaw.split("\n").map(s => s.trim()).filter(Boolean);
     const configId = document.getElementById("live-config").value || null;
+    const testingMode = !!document.getElementById("live-testing-mode")?.checked;
 
     try {
       const resp = await fetch("/api/live/start/", {
@@ -462,6 +465,7 @@
         body: JSON.stringify({
           symbols,
           config_id: configId ? parseInt(configId) : null,
+          testing_mode: testingMode,
         }),
       });
 
@@ -473,6 +477,7 @@
       document.getElementById("live-session-id").textContent = sessionId;
       setState("running");
       appendLog(`Session #${sessionId} submitted to Celery with ${symbols.length} symbols`);
+      appendLog(`Mode: ${testingMode ? "Testing feed" : "Live feed"}`);
       appendLog(`Opening detail page…`);
 
       // Hand off to the full detail page (charts, trades, logs, controls).
@@ -483,7 +488,19 @@
       setState("error");
       btnStart.disabled = false;
     }
-  });
+  }
+
+  if (form) {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      await startSession();
+    });
+  }
+  if (btnStart) {
+    btnStart.addEventListener("click", async () => {
+      await startSession();
+    });
+  }
 
   btnPause.addEventListener("click", () => sendControl("pause"));
   btnResume.addEventListener("click", () => sendControl("resume"));

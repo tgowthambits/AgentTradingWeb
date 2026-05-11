@@ -98,6 +98,14 @@ class BacktestTrade(models.Model):
     exit_reason = models.CharField(max_length=200, default="")
     entry_time = models.DateTimeField(null=True, blank=True)
     exit_time = models.DateTimeField(null=True, blank=True)
+    sl_recovery_resets = models.IntegerField(
+        default=0,
+        help_text="Number of times the stop-loss recovery window reset before this trade exited",
+    )
+    sl_recovery_events = models.JSONField(
+        default=list, blank=True,
+        help_text="Per-breach observation events: [{time, price, stop_price, reset_no, ...}]",
+    )
 
     class Meta:
         ordering = ["order_id"]
@@ -179,6 +187,14 @@ class LiveTrade(models.Model):
     exit_reason = models.CharField(max_length=200, default="")
     entry_time = models.DateTimeField(null=True, blank=True)
     exit_time = models.DateTimeField(null=True, blank=True)
+    sl_recovery_resets = models.IntegerField(
+        default=0,
+        help_text="Number of times the stop-loss recovery window reset before this trade exited",
+    )
+    sl_recovery_events = models.JSONField(
+        default=list, blank=True,
+        help_text="Per-breach observation events: [{time, price, stop_price, reset_no, ...}]",
+    )
 
     class Meta:
         ordering = ["order_id"]

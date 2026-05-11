@@ -132,8 +132,7 @@
   bindDeleteButtons();
 
   // ─── Backtest Start ─────────────────────────────────────
-  form.addEventListener("submit", async (e) => {
-    e.preventDefault();
+  async function startBacktest() {
     btnStart.disabled = true;
     btnStart.textContent = "Starting...";
 
@@ -183,7 +182,19 @@
     } catch (err) {
       showError(err.message || "Failed to start backtest");
     }
-  });
+  }
+
+  if (form) {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      await startBacktest();
+    });
+  }
+  if (btnStart) {
+    btnStart.addEventListener("click", async () => {
+      await startBacktest();
+    });
+  }
 
   // ─── Control Buttons ────────────────────────────────────
   btnPause.addEventListener("click", () => sendControl("pause"));

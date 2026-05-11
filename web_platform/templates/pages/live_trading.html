@@ -38,8 +38,16 @@
             </select>
           </fieldset>
 
+          <fieldset class="fieldset">
+            <legend class="fieldset-legend text-xs">Live Testing</legend>
+            <label class="label cursor-pointer justify-start gap-3">
+              <input id="live-testing-mode" type="checkbox" class="toggle toggle-sm" />
+              <span class="text-xs">Enable testing mode (use simulated feed)</span>
+            </label>
+          </fieldset>
+
           <div class="flex flex-wrap gap-2 mt-2">
-            <button type="submit" id="btn-start-live" class="btn btn-primary btn-sm flex-1 min-w-24">
+            <button type="button" id="btn-start-live" class="btn btn-primary btn-sm flex-1 min-w-24">
               Start Session
             </button>
             <button type="button" id="btn-pause-live" class="btn btn-ghost btn-sm flex-1 min-w-24 hidden">

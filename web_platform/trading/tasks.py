@@ -471,6 +471,14 @@ def run_live_task(self, session_id: int) -> None:
         if not config:
             raise ValueError("No config snapshot on session")
 
+        live_testing_cfg = config.get("live_testing") or {}
+        use_testing_feed = bool(live_testing_cfg.get("enabled", False))
+        if use_testing_feed:
+            # In testing mode, align engine behavior with backtest path.
+            bt_cfg = dict(config.get("backtest") or {})
+            bt_cfg["enabled"] = True
+            config["backtest"] = bt_cfg
+
         engine = build_engine(config)
         load_indicators_from_config_paths(
             engine,
@@ -483,12 +491,27 @@ def run_live_task(self, session_id: int) -> None:
         allow_buy = config.get("trading", {}).get("allow_buy", True)
         allow_sell = config.get("trading", {}).get("allow_sell", False)
         refresh_interval = float(config.get("trading", {}).get("refresh_interval", 5))
+        if use_testing_feed:
+            # In testing mode we advance one simulated bar per second.
+            refresh_interval = 0.2
         try:
-            live_lookback = int((config.get("trading") or {}).get("lookback_bars") or 0)
+            lookback_cfg = (config.get("backtest") or {}) if use_testing_feed else (config.get("trading") or {})
+            live_lookback = int(lookback_cfg.get("lookback_bars") or 0)
         except (TypeError, ValueError):
             live_lookback = 0
 
-        _send(group, {"type": "status", "status": "running", "message": "Live session started"})
+        testing_state: Dict[str, Dict[str, Any]] = {}
+        testing_api_base_url = "http://127.0.0.1:8000"
+        if use_testing_feed:
+            start_date, end_date, resolution = _resolve_live_feed_window(config)
+            testing_api_base_url = str(live_testing_cfg.get("api_base_url") or testing_api_base_url).strip() or testing_api_base_url
+            testing_state = {
+                sym: {"cursor": 0, "bars": [], "done": False}
+                for sym in symbols
+            }
+
+        mode_msg = "Live session started (testing feed)" if use_testing_feed else "Live session started"
+        _send(group, {"type": "status", "status": "running", "message": mode_msg})
 
         _, log_batcher = log_handler  # type: ignore[misc]
 
@@ -535,12 +558,21 @@ def run_live_task(self, session_id: int) -> None:
 
             for symbol in symbols:
                 try:
-                    df = data_loader.load_symbol_data(
-                        symbol,
-                        config.get("date_range", {}).get("start_date", ""),
-                        config.get("date_range", {}).get("end_date", ""),
-                        config.get("resolution", "1"),
-                    )
+                    if use_testing_feed:
+                        df = _next_testing_slice_from_api(
+                            state=testing_state,
+                            symbol=symbol,
+                            start_date=start_date,
+                            end_date=end_date,
+                            api_base_url=testing_api_base_url,
+                        )
+                    else:
+                        df = data_loader.load_symbol_data(
+                            symbol,
+                            config.get("date_range", {}).get("start_date", ""),
+                            config.get("date_range", {}).get("end_date", ""),
+                            config.get("resolution", "1"),
+                        )
                     if df is None or df.empty:
                         continue
                     df = data_loader.prepare_for_indicators(df)
@@ -593,15 +625,17 @@ def run_live_task(self, session_id: int) -> None:
                     decision["final_signal"] = gated
                     decision["latest_price"] = current_price
                     decision["current_price"] = current_price
-                    decision["current_time"] = bar_time
+                    engine_timestamp = (
+                        bar_time.replace(tzinfo=None) if timezone.is_aware(bar_time) else bar_time
+                    )
+                    decision["current_time"] = engine_timestamp
 
-                    lot_sizes = config.get("trading", {}).get("lot_sizes", {})
-                    qty = lot_sizes.get(symbol, config.get("trading", {}).get("default_quantity", 20))
+                    qty = _resolve_quantity_like_backtest(config, symbol)
                     engine.execute_trading_decision(
                         decision,
                         quantity=qty,
                         df=df,
-                        current_timestamp=bar_time,
+                        current_timestamp=engine_timestamp,
                     )
 
                     results.append({
@@ -682,6 +716,14 @@ def run_live_task(self, session_id: int) -> None:
                 update_payload["new_trades"] = new_trades
             _send(group, update_payload)
 
+            if use_testing_feed and _testing_feed_complete(symbols, testing_state):
+                _send(group, {
+                    "type": "status",
+                    "status": "stopping",
+                    "message": "Live testing feed completed",
+                })
+                break
+
             time.sleep(refresh_interval)
 
         # Final persist + summary refresh.
@@ -723,6 +765,131 @@ def run_live_task(self, session_id: int) -> None:
 
 
 # ── helpers ──────────────────────────────────────────────────
+
+def _resolve_live_feed_window(config: Dict[str, Any]) -> Tuple[str, str, str]:
+    date_range = config.get("date_range") or {}
+    backtest = config.get("backtest") or {}
+
+    start_date = (
+        date_range.get("start_date")
+        or backtest.get("start_date")
+        or ""
+    )
+    end_date = (
+        date_range.get("end_date")
+        or backtest.get("end_date")
+        or ""
+    )
+    resolution = (
+        config.get("resolution")
+        or date_range.get("resolution")
+        or backtest.get("resolution")
+        or "1"
+    )
+
+    start_date = str(start_date).strip()
+    end_date = str(end_date).strip()
+    resolution = str(resolution).strip() or "1"
+    if not start_date or not end_date:
+        raise ValueError("Live testing requires start_date and end_date in trading config")
+    return start_date, end_date, resolution
+
+
+def _next_testing_slice_from_api(
+    *,
+    state: Dict[str, Dict[str, Any]],
+    symbol: str,
+    start_date: str,
+    end_date: str,
+    api_base_url: str,
+):
+    import pandas as pd
+
+    sym_state = state.get(symbol)
+    if not sym_state:
+        return None
+    if sym_state.get("done") and not sym_state.get("bars"):
+        return None
+
+    if not sym_state.get("done"):
+        payload = _fetch_testing_next_bar(
+            symbol=symbol,
+            cursor=int(sym_state.get("cursor", 0)),
+            start_date=start_date,
+            end_date=end_date,
+            api_base_url=api_base_url,
+        )
+        bar = payload.get("bar")
+        if bar:
+            sym_state.setdefault("bars", []).append({
+                "time": int(bar.get("time", 0)),
+                "open": float(bar.get("open", 0) or 0),
+                "high": float(bar.get("high", 0) or 0),
+                "low": float(bar.get("low", 0) or 0),
+                "close": float(bar.get("close", 0) or 0),
+                "volume": float(bar.get("volume", 0) or 0),
+            })
+        sym_state["cursor"] = int(payload.get("next_cursor", sym_state.get("cursor", 0)))
+        sym_state["done"] = not bool(payload.get("has_more", False))
+
+    bars = sym_state.get("bars") or []
+    if not bars:
+        return None
+    return pd.DataFrame(bars)
+
+
+def _fetch_testing_next_bar(
+    *,
+    symbol: str,
+    cursor: int,
+    start_date: str,
+    end_date: str,
+    api_base_url: str,
+) -> Dict[str, Any]:
+    import requests
+
+    base = api_base_url.rstrip("/")
+    url = f"{base}/api/fyers/live-feed/next/"
+    params = {
+        "symbol": symbol,
+        "cursor": int(cursor),
+        "start_date": start_date,
+        "end_date": end_date,
+    }
+    try:
+        resp = requests.get(url, params=params, timeout=30)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"Testing feed request failed for {symbol}: {exc}") from exc
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Testing feed HTTP {resp.status_code} for {symbol}: {resp.text[:200]}")
+    try:
+        return resp.json() or {}
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"Testing feed returned non-JSON for {symbol}: {exc}") from exc
+
+
+def _testing_feed_complete(
+    symbols: List[str],
+    state: Dict[str, Dict[str, Any]],
+) -> bool:
+    has_any = False
+    for symbol in symbols:
+        sym_state = state.get(symbol) or {}
+        if sym_state:
+            has_any = True
+        if not bool(sym_state.get("done", False)):
+            return False
+    return has_any
+
+
+def _resolve_quantity_like_backtest(config: Dict[str, Any], symbol: str) -> int:
+    """Use same quantity source as engine.bridge._get_quantity."""
+    lot_sizes = config.get("lot_sizes", (config.get("trading") or {}).get("lot_sizes", {}))
+    default_lot = (config.get("trading") or {}).get("default_lot_size", 20)
+    try:
+        return int(lot_sizes.get(symbol, default_lot))
+    except (TypeError, ValueError):
+        return int(default_lot)
 
 def _read_control(model_cls, pk: int) -> Optional[str]:
     """Cheap `control` column read used every iteration."""
@@ -767,6 +934,33 @@ def _serialize_open_positions(open_df) -> List[Dict[str, Any]]:
             if aware is not None:
                 entry_iso = aware.isoformat()
 
+        sl_resets_raw = row.get("sl_recovery_resets", 0)
+        try:
+            sl_resets_open = int(sl_resets_raw or 0)
+        except (TypeError, ValueError):
+            sl_resets_open = 0
+
+        sl_events_raw_open = row.get("sl_recovery_events", []) or []
+        if not isinstance(sl_events_raw_open, list):
+            sl_events_raw_open = []
+        sl_events_open: List[Dict[str, Any]] = []
+        for ev in sl_events_raw_open:
+            if not isinstance(ev, dict):
+                continue
+            ev_time = ev.get("time")
+            if ev_time is not None and not isinstance(ev_time, str):
+                aware = _to_aware(ev_time)
+                ev_time = aware.isoformat() if aware else None
+            sl_events_open.append({
+                "time": ev_time,
+                "price": float(ev.get("price", 0) or 0),
+                "stop_price": float(ev.get("stop_price", 0) or 0),
+                "reset_no": int(ev.get("reset_no", 0) or 0),
+                "max_resets": int(ev.get("max_resets", 0) or 0),
+                "observe_seconds": float(ev.get("observe_seconds", 0) or 0),
+                "position_type": str(ev.get("position_type", "")),
+            })
+
         out.append({
             "order_id": int(row.get("order_id", 0) or 0),
             "symbol": str(row.get("symbol", "")),
@@ -777,6 +971,8 @@ def _serialize_open_positions(open_df) -> List[Dict[str, Any]]:
             "entry_time": entry_iso,
             "unrealized_pnl": round(unreal, 2),
             "unrealized_pct": round(pct, 2),
+            "sl_recovery_resets": sl_resets_open,
+            "sl_recovery_events": sl_events_open,
         })
     return out
 
@@ -786,6 +982,7 @@ def _to_aware(ts):
     object into a tz-aware ``datetime``. Returns None if it can't be parsed.
     """
     import pandas as pd
+    from numbers import Real
     from datetime import datetime
 
     if ts is None:
@@ -813,9 +1010,10 @@ def _to_aware(ts):
             pass
 
     # Unix epoch (seconds or milliseconds)
-    if isinstance(ts, (int, float)):
+    if isinstance(ts, Real) and not isinstance(ts, bool):
         try:
-            secs = ts / 1000.0 if ts > 10_000_000_000 else float(ts)
+            ts_val = float(ts)
+            secs = ts_val / 1000.0 if ts_val > 10_000_000_000 else ts_val
             ts = datetime.fromtimestamp(secs)
         except Exception:  # noqa: BLE001
             return None
@@ -918,8 +1116,6 @@ def _persist_trades_generic(
     Idempotent: tracks ``saved_order_ids`` so we don't insert the same trade
     twice across iterations.
     """
-    import pandas as pd
-
     closed = engine.get_closed_orders()
     if closed is None or closed.empty:
         return []
@@ -943,16 +1139,42 @@ def _persist_trades_generic(
 
         entry_time = row.get("entry_time")
         exit_time = row.get("exit_time")
-        if pd.notna(entry_time) and pd.notna(exit_time):
-            secs = int((exit_time - entry_time).total_seconds())
+        entry_dt = _to_aware(entry_time)
+        exit_dt = _to_aware(exit_time)
+        if entry_dt and exit_dt:
+            secs = int((exit_dt - entry_dt).total_seconds())
             h, rem = divmod(abs(secs), 3600)
             m, s = divmod(rem, 60)
             duration = f"{h:02d}:{m:02d}:{s:02d}"
         else:
             duration = "N/A"
 
-        entry_dt = _to_aware(entry_time)
-        exit_dt = _to_aware(exit_time)
+        sl_resets_raw = row.get("sl_recovery_resets", 0)
+        try:
+            sl_resets = int(sl_resets_raw or 0)
+        except (TypeError, ValueError):
+            sl_resets = 0
+
+        sl_events_raw = row.get("sl_recovery_events", []) or []
+        if not isinstance(sl_events_raw, list):
+            sl_events_raw = []
+        sl_events: List[Dict[str, Any]] = []
+        for ev in sl_events_raw:
+            if not isinstance(ev, dict):
+                continue
+            ev_time = ev.get("time")
+            if ev_time is not None and not isinstance(ev_time, str):
+                aware = _to_aware(ev_time)
+                ev_time = aware.isoformat() if aware else None
+            sl_events.append({
+                "time": ev_time,
+                "price": float(ev.get("price", 0) or 0),
+                "stop_price": float(ev.get("stop_price", 0) or 0),
+                "reset_no": int(ev.get("reset_no", 0) or 0),
+                "max_resets": int(ev.get("max_resets", 0) or 0),
+                "observe_seconds": float(ev.get("observe_seconds", 0) or 0),
+                "position_type": str(ev.get("position_type", "")),
+            })
 
         trade_payload = {
             "order_id": order_id,
@@ -971,6 +1193,8 @@ def _persist_trades_generic(
             "exit_reason": str(row.get("exit_reason", "N/A")),
             "entry_time": entry_dt,
             "exit_time": exit_dt,
+            "sl_recovery_resets": sl_resets,
+            "sl_recovery_events": sl_events,
         }
 
         trade_model.objects.create(**{parent_field: parent}, **trade_payload)

@@ -1,6 +1,6 @@
 symbols:
-- BSE:SENSEX26APR77300PE
-- BSE:SENSEX26APR77300CE
+- BSE:SENSEX2651475400PE
+- BSE:SENSEX2651476400CE
 lot_sizes:
   NSE:NIFTY26APR23900PE: 20
   NSE:NIFTY26APR24300CE: 20
@@ -11,10 +11,29 @@ lot_sizes:
   NSE:BANKNIFTY26JAN59600PE: 30
   NSE:BANKNIFTY26JAN59600CE: 30
   default: 35
+  NSE:NIFTY2650524000PE: 20
+  NSE:NIFTY2650524000CE: 20
+  NSE:NIFTY26MAY23750PE: 20
+  NSE:NIFTY26MAY24300CE: 20
+  BSE:SENSEX2651476400PE: 20
+  BSE:SENSEX2651476400CE: 20
+  BSE:SENSEX2651476000PE: 20
+  BSE:SENSEX2651476000CE: 20
+  BSE:SENSEX2651475400PE: 20
 date_range:
-  start_date: '2026-04-26 09:15:00'
-  end_date: '2026-04-27 16:15:00'
+  start_date: '2026-05-10 18:15:00'
+  end_date: '2026-05-12 16:15:00'
   resolution: 5S
+backtest:
+  enabled: false
+  start_date: '2026-05-10'
+  end_date: '2026-05-12'
+  initial_capital: 300000.0
+  speed: fast
+  resolution: 5S
+  entry_slippage: 0.05
+  exit_slippage: 0.05
+  lookback_bars: 400
 resolution: 5S
 aggregation_strategy: weighted
 min_agreement: 0.7
@@ -139,16 +158,6 @@ output:
     enabled: true
     show_entry_high: true
     show_exit_low: true
-backtest:
-  enabled: false
-  start_date: '2026-04-26'
-  end_date: '2026-04-27'
-  initial_capital: 200000.0
-  speed: fast
-  resolution: 5S
-  entry_slippage: 0.05
-  exit_slippage: 0.05
-  lookback_bars: 400
 broker:
   enabled: true
   type: paper
@@ -167,12 +176,27 @@ risk_management:
     seconds: 120
   stop_loss:
     method: fixed_amount
+    # Sizing target. The stop price is derived as entry ± max_loss_per_trade/qty.
+    # Real fills can slip past this on a gap, in which case the booked loss
+    # is whatever the actual exit gave (no synthetic rewrite anymore).
     max_loss_per_trade: 2000.0
+    # Optional hard ceiling for the *booked* loss. Together with the line
+    # above this defines the band you're willing to lose:
+    #   - actual loss <= max_loss_per_trade   -> shown as-is (best case).
+    #   - between target and max              -> shown as-is, no rewrite.
+    #   - actual loss >  max_loss_per_trade_max -> exit price + PnL clamped
+    #                                              to exactly the ceiling.
+    # Set to null (or remove) to disable the cap entirely.
+    max_loss_per_trade_max: 3000.0
     atr_multiplier: 1.5
     min_stop_pct: 0.8
     max_stop_pct: 3.0
     breakeven_enabled: false
     breakeven_trigger_ratio: 1.02
+    recovery_window:
+      enabled: true
+      observe_seconds: 50
+      max_resets: 3
   profit_targets:
     enabled: true
     exit_on_first_target_hit: true

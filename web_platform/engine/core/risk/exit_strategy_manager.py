@@ -96,6 +96,26 @@ class ExitStrategyManager:
         stop_loss_config = risk_mgmt_config.get('stop_loss', {})
         self.breakeven_enabled = stop_loss_config.get('breakeven_enabled', True)  # Default True to maintain current behavior
         self.breakeven_trigger_ratio = stop_loss_config.get('breakeven_trigger_ratio', 1.05)
+
+        # Stop-loss recovery observation window: when enabled, a stop-loss
+        # breach starts an observation timer instead of exiting instantly. If
+        # price recovers above the stop before `observe_seconds` elapses, the
+        # exit is cancelled and a "reset" is counted. After `max_resets`
+        # recoveries, any further breach exits immediately.
+        recovery_window_cfg = stop_loss_config.get('recovery_window', {})
+        self.sl_recovery_enabled = bool(recovery_window_cfg.get('enabled', False))
+        try:
+            self.sl_recovery_observe_seconds = float(recovery_window_cfg.get('observe_seconds', 10))
+        except (TypeError, ValueError):
+            self.sl_recovery_observe_seconds = 10.0
+        try:
+            self.sl_recovery_max_resets = int(recovery_window_cfg.get('max_resets', 2))
+        except (TypeError, ValueError):
+            self.sl_recovery_max_resets = 2
+        if self.sl_recovery_observe_seconds < 0:
+            self.sl_recovery_observe_seconds = 0.0
+        if self.sl_recovery_max_resets < 0:
+            self.sl_recovery_max_resets = 0
         
         # Get trailing stop config (used by runtime exit logic)
         trailing_stop_config = risk_mgmt_config.get('trailing_stop', {})
@@ -890,31 +910,111 @@ class ExitStrategyManager:
             elif breakeven_activated:
                 hard_stop = entry_price
         
-        # Check if stop loss hit
-        if position_type == 'LONG' and current_price <= hard_stop:
-            reason = 'Breakeven stop hit (protected capital)' if breakeven_activated else 'Hard stop loss hit'
+        # Check if stop loss hit (with optional observation/recovery window)
+        if position_type == 'LONG':
+            sl_breached = current_price <= hard_stop
+        else:  # SHORT
+            sl_breached = current_price >= hard_stop
+
+        base_sl_reason = (
+            'Breakeven stop hit (protected capital)'
+            if breakeven_activated else 'Hard stop loss hit'
+        )
+
+        def _build_sl_exit(reason: str) -> Dict:
             exit_price = hard_stop
-            exit_pnl = (exit_price - entry_price) * quantity
+            if position_type == 'LONG':
+                exit_pnl = (exit_price - entry_price) * quantity
+            else:
+                exit_pnl = (entry_price - exit_price) * quantity
             return {
                 'should_exit': True,
                 'reason': reason,
                 'exit_price': exit_price,
                 'pnl': exit_pnl,
                 'exit_percentage': 100,
-                'confidence': 1.0
+                'confidence': 1.0,
             }
-        elif position_type == 'SHORT' and current_price >= hard_stop:
-            reason = 'Breakeven stop hit (protected capital)' if breakeven_activated else 'Hard stop loss hit'
-            exit_price = hard_stop
-            exit_pnl = (entry_price - exit_price) * quantity
-            return {
-                'should_exit': True,
-                'reason': reason,
-                'exit_price': exit_price,
-                'pnl': exit_pnl,
-                'exit_percentage': 100,
-                'confidence': 1.0
-            }
+
+        def _clear_recovery_state() -> None:
+            position.pop('sl_recovery_state', None)
+            position.pop('sl_recovery_start', None)
+            position.pop('sl_recovery_breach_price', None)
+
+        if not self.sl_recovery_enabled:
+            # Legacy behavior: instant exit on breach.
+            if sl_breached:
+                return _build_sl_exit(base_sl_reason)
+        else:
+            sl_state = position.get('sl_recovery_state')
+            sl_start = position.get('sl_recovery_start')
+            sl_resets_used = int(position.get('sl_recovery_resets', 0))
+            sym_label = position.get('symbol', '')
+
+            if sl_breached and sl_resets_used >= self.sl_recovery_max_resets:
+                _clear_recovery_state()
+                reason = (
+                    f"{base_sl_reason} (recovery resets exhausted: "
+                    f"{sl_resets_used}/{self.sl_recovery_max_resets})"
+                )
+                return _build_sl_exit(reason)
+
+            if sl_breached:
+                if sl_state != 'observing':
+                    position['sl_recovery_state'] = 'observing'
+                    position['sl_recovery_start'] = current_time
+                    position['sl_recovery_breach_price'] = current_price
+                    sl_state = 'observing'
+                    sl_start = current_time
+
+                    # Record an event so the UI can drop a label on the chart
+                    # at the exact bar where SL recovery observation kicked in.
+                    try:
+                        evt_time_iso = current_time.isoformat()
+                    except (AttributeError, ValueError):
+                        evt_time_iso = None
+                    events_list = position.setdefault('sl_recovery_events', [])
+                    events_list.append({
+                        'time': evt_time_iso,
+                        'price': float(current_price),
+                        'stop_price': float(hard_stop),
+                        'reset_no': sl_resets_used + 1,
+                        'max_resets': self.sl_recovery_max_resets,
+                        'observe_seconds': self.sl_recovery_observe_seconds,
+                        'position_type': position_type,
+                    })
+
+                    print(
+                        f"⏳ SL breach observation started for {sym_label}: "
+                        f"price ₹{current_price:.2f} crossed SL ₹{hard_stop:.2f}, "
+                        f"observing {self.sl_recovery_observe_seconds:.0f}s "
+                        f"(resets used {sl_resets_used}/{self.sl_recovery_max_resets})"
+                    )
+
+                try:
+                    elapsed = (current_time - sl_start).total_seconds() if sl_start else 0.0
+                except TypeError:
+                    elapsed = 0.0
+
+                if elapsed >= self.sl_recovery_observe_seconds:
+                    _clear_recovery_state()
+                    reason = (
+                        f"{base_sl_reason} (no recovery in {elapsed:.0f}s; "
+                        f"resets used {sl_resets_used}/{self.sl_recovery_max_resets})"
+                    )
+                    return _build_sl_exit(reason)
+                # Still observing this iteration: skip stop-loss exit and let
+                # other checks (trailing/profit/time) run, position stays open.
+            elif sl_state == 'observing':
+                # Price recovered above stop within window: count a reset.
+                sl_resets_used += 1
+                position['sl_recovery_resets'] = sl_resets_used
+                _clear_recovery_state()
+                print(
+                    f"♻️  SL recovered for {sym_label}: price ₹{current_price:.2f} "
+                    f"back above SL ₹{hard_stop:.2f} (reset "
+                    f"{sl_resets_used}/{self.sl_recovery_max_resets})"
+                )
         
         # 4. Check trailing stop (if enabled)
         if self.trailing_enabled:

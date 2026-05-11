@@ -1,7 +1,7 @@
 import re
 import yaml
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from datetime import datetime
 
 from ninja import NinjaAPI, Schema, File, UploadedFile
@@ -75,6 +75,8 @@ class TradeOut(Schema):
     exit_reason: str
     entry_time: Optional[datetime] = None
     exit_time: Optional[datetime] = None
+    sl_recovery_resets: int = 0
+    sl_recovery_events: List[Dict[str, Any]] = []
 
 
 class BacktestDetailOut(Schema):
@@ -85,6 +87,7 @@ class BacktestDetailOut(Schema):
 class LiveSessionIn(Schema):
     symbols: List[str]
     config_id: Optional[int] = None
+    testing_mode: bool = False
 
 
 class LiveSessionOut(Schema):
@@ -124,6 +127,19 @@ class TradingSymbolsApplyIn(Schema):
     call_symbol: str
     lot_put: int = 20
     lot_call: int = 20
+
+
+class FyersFeedNextOut(Schema):
+    ok: bool
+    symbol: str
+    start_date: str
+    end_date: str
+    resolution: str
+    cursor: int
+    next_cursor: int
+    total_bars: int
+    has_more: bool
+    bar: Optional[Dict[str, Any]] = None
 
 
 _FYERS_SYM_RE = re.compile(r"^[A-Z0-9][A-Z0-9:_\-]{4,120}$")
@@ -331,6 +347,27 @@ def _fyers_client():
         return None, None
 
 
+def _feed_defaults_from_trading_config() -> dict:
+    """Load feed defaults from trading YAML."""
+    cfg: dict = {}
+    path = settings.TRADING_CONFIG_PATH
+    if path.exists():
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = yaml.safe_load(f) or {}
+
+    date_range = cfg.get("date_range") or {}
+    backtest = cfg.get("backtest") or {}
+
+    return {
+        "start_date": date_range.get("start_date") or backtest.get("start_date"),
+        "end_date": date_range.get("end_date") or backtest.get("end_date"),
+        "resolution": cfg.get("resolution")
+        or date_range.get("resolution")
+        or backtest.get("resolution")
+        or "1",
+    }
+
+
 @api.get("/fyers/options-chain/")
 def fyers_options_chain(
     request,
@@ -361,6 +398,102 @@ def fyers_options_chain(
     normalized = normalize_fn(raw)
     normalized["raw_code"] = raw.get("code")
     return normalized
+
+
+@api.get("/fyers/live-feed/next/", response=FyersFeedNextOut)
+def fyers_live_feed_next(
+    request,
+    symbol: str,
+    cursor: int = 0,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+):
+    """
+    Simulated live feed endpoint.
+    Each call returns one bar at ``cursor`` and the next cursor value.
+    """
+    if cursor < 0:
+        return api.create_response(request, {"message": "cursor must be >= 0"}, status=400)
+
+    client, _normalize_fn = _fyers_client()
+    if client is None:
+        return api.create_response(
+            request,
+            {"message": "Fyers is not configured (engine/config/fyers_config.yaml)."},
+            status=503,
+        )
+
+    defaults = _feed_defaults_from_trading_config()
+    from_dt = (start_date or defaults["start_date"] or "").strip()
+    to_dt = (end_date or defaults["end_date"] or "").strip()
+    resolution = str(defaults["resolution"]).strip() or "1"
+
+    if not from_dt or not to_dt:
+        return api.create_response(
+            request,
+            {"message": "start_date/end_date missing. Provide query params or set date_range in trading_config.yaml."},
+            status=400,
+        )
+
+    try:
+        df = client.fetch(symbol=symbol, start_date=from_dt, end_date=to_dt, resolution=resolution)
+    except Exception as exc:  # noqa: BLE001
+        return api.create_response(request, {"message": str(exc)}, status=502)
+
+    if df is None or df.empty:
+        return {
+            "ok": True,
+            "symbol": symbol,
+            "start_date": from_dt,
+            "end_date": to_dt,
+            "resolution": resolution,
+            "cursor": cursor,
+            "next_cursor": cursor,
+            "total_bars": 0,
+            "has_more": False,
+            "bar": None,
+        }
+
+    ordered = df.sort_values("Time").reset_index(drop=True)
+    total = int(len(ordered))
+
+    if cursor >= total:
+        return {
+            "ok": True,
+            "symbol": symbol,
+            "start_date": from_dt,
+            "end_date": to_dt,
+            "resolution": resolution,
+            "cursor": cursor,
+            "next_cursor": cursor,
+            "total_bars": total,
+            "has_more": False,
+            "bar": None,
+        }
+
+    row = ordered.iloc[cursor]
+    bar = {
+        "time": int(row["Time"]),
+        "open": float(row["Open"]),
+        "high": float(row["High"]),
+        "low": float(row["Low"]),
+        "close": float(row["Close"]),
+        "volume": float(row.get("TradeVol", 0) or 0),
+    }
+    next_cursor = cursor + 1
+
+    return {
+        "ok": True,
+        "symbol": symbol,
+        "start_date": from_dt,
+        "end_date": to_dt,
+        "resolution": resolution,
+        "cursor": cursor,
+        "next_cursor": next_cursor,
+        "total_bars": total,
+        "has_more": next_cursor < total,
+        "bar": bar,
+    }
 
 
 @api.post("/trading-config/symbols/", response=dict)
@@ -549,6 +682,13 @@ def start_live_session(request, payload: LiveSessionIn):
             status=400,
         )
 
+    # Per-session toggle: when enabled, live task consumes the simulated
+    # testing feed path instead of the direct live data fetch path.
+    config_snapshot = dict(config_snapshot)
+    live_testing = dict(config_snapshot.get("live_testing") or {})
+    live_testing["enabled"] = bool(payload.testing_mode)
+    config_snapshot["live_testing"] = live_testing
+
     session = LiveSession.objects.create(
         config_id=payload.config_id,
         config_snapshot=config_snapshot,
@@ -609,6 +749,7 @@ def get_live_session(request, session_id: int):
         "quantity", "pnl", "return_pct", "total_charges", "net_profit",
         "is_paper", "duration", "entry_reason", "exit_reason",
         "entry_time", "exit_time",
+        "sl_recovery_resets", "sl_recovery_events",
     ))
     return {"session": session, "trades": trades}
 
