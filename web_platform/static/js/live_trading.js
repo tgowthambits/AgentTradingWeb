@@ -454,6 +454,18 @@
     const symbols = symbolsRaw.split("\n").map(s => s.trim()).filter(Boolean);
     const configId = document.getElementById("live-config").value || null;
     const testingMode = !!document.getElementById("live-testing-mode")?.checked;
+    // datetime-local emits ``YYYY-MM-DDTHH:MM``; the engine + Fyers data
+    // loader expect ``YYYY-MM-DD HH:MM:SS``, so normalize before posting.
+    const toEngineTs = (v) => {
+      const s = (v || "").trim();
+      if (!s) return "";
+      let out = s.replace("T", " ");
+      if (out.length === 16) out += ":00";
+      return out;
+    };
+    const startDate = toEngineTs(document.getElementById("live-start")?.value);
+    const endDate = toEngineTs(document.getElementById("live-end")?.value);
+    const resolution = document.getElementById("live-resolution")?.value || "";
 
     try {
       const resp = await fetch("/api/live/start/", {
@@ -466,6 +478,9 @@
           symbols,
           config_id: configId ? parseInt(configId) : null,
           testing_mode: testingMode,
+          start_date: startDate,
+          end_date: endDate,
+          resolution,
         }),
       });
 

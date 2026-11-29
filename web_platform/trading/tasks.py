@@ -7,11 +7,15 @@ WebSocket. Task control (pause / resume / stop) is coordinated through the DB
 `control` field on the run/session model, which the task re-reads on every
 loop iteration.
 """
+import json
 import logging
+import os
+import sys
 import threading
 import time
 import traceback
 from collections import deque
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from celery import shared_task
@@ -20,6 +24,15 @@ from asgiref.sync import async_to_sync
 from django.utils import timezone
 
 logger = logging.getLogger("trading.tasks")
+
+
+# ── ProcessPool worker globals ─────────────────────────────────
+# These are populated by ``_pool_init`` once per child process and reused
+# across the trials that get scheduled on the same worker. Keeping the
+# preloaded dataframes here means each worker pays the load cost once
+# instead of once-per-trial.
+_POOL_FRAMES: Optional[Dict[str, Any]] = None
+_POOL_BASE_CONFIG: Optional[Dict[str, Any]] = None
 
 
 # ── channels helpers ───────────────────────────────────────────
@@ -764,6 +777,1118 @@ def run_live_task(self, session_id: int) -> None:
         _detach_log_stream(log_handler)
 
 
+# ── optimization task ────────────────────────────────────────
+
+@shared_task(bind=True, max_retries=0, name="trading.tasks.run_optimization_task")
+def run_optimization_task(self, run_id: int) -> None:
+    """Run a parameter optimization (grid or random search).
+
+    Each parameter combination is a "trial": we apply the overrides on top of
+    the run's ``config_snapshot``, run a full backtest using cached symbol
+    data, then persist the metrics into an ``OptimizationTrial`` row. The
+    best trial so far is tracked on the ``OptimizationRun`` and broadcast over
+    the ``optimization_<id>`` channels group after each completed trial.
+    """
+    from trading.models import OptimizationRun
+
+    group = f"optimization_{run_id}"
+    log_handler = _attach_log_stream(group)
+    _, log_batcher = log_handler
+
+    try:
+        opt_run = OptimizationRun.objects.get(pk=run_id)
+    except OptimizationRun.DoesNotExist:
+        logger.error("OptimizationRun %s missing", run_id)
+        _detach_log_stream(log_handler)
+        return
+
+    opt_run.status = "running"
+    opt_run.control = "run"
+    opt_run.celery_task_id = self.request.id or ""
+    opt_run.save(update_fields=["status", "control", "celery_task_id"])
+
+    _send(group, {
+        "type": "status",
+        "status": "running",
+        "message": "Preparing optimization...",
+    })
+
+    try:
+        from django.conf import settings
+        from engine.bridge import (
+            build_engine,
+            create_backtest_generators,
+            get_backtest_summary,
+            load_indicators_from_config_paths,
+            run_backtest_iteration,
+        )
+        from engine.data.data_loader import DataLoader
+
+        base_config = dict(opt_run.config_snapshot or {})
+        if not base_config:
+            raise ValueError("No config snapshot on optimization run")
+
+        symbols: List[str] = list(opt_run.symbols or [])
+        if not symbols:
+            raise ValueError("No symbols configured for optimization")
+
+        method = opt_run.method or "grid"
+        objective = opt_run.objective or "total_pnl"
+        max_trials = int(opt_run.max_trials or 50)
+        min_trades = int(opt_run.min_trades or 0)
+        param_space = list(opt_run.parameter_space or [])
+        if not param_space:
+            raise ValueError("No parameters configured for optimization")
+
+        resolved_space = _resolve_parameter_space(param_space)
+        if method == "random":
+            combinations = _random_combinations(resolved_space, max_trials)
+        else:
+            combinations = _grid_combinations(resolved_space, max_trials)
+
+        total = len(combinations)
+        if total == 0:
+            raise ValueError("Parameter space resolved to 0 combinations")
+
+        opt_run.total_trials = total
+        opt_run.save(update_fields=["total_trials"])
+
+        # Pre-load market data once and reuse for every trial.
+        loader = DataLoader()
+        data_dir = base_config.get("data_dir", str(settings.BASE_DIR / "data"))
+        loaded_frames: Dict[str, Any] = {}
+        for symbol in symbols:
+            df = _load_symbol_dataframe(
+                loader=loader,
+                symbol=symbol,
+                start_date=opt_run.start_date,
+                end_date=opt_run.end_date,
+                resolution=opt_run.resolution,
+                data_dir=data_dir,
+            )
+            if df is not None and not getattr(df, "empty", True):
+                loaded_frames[symbol] = df
+        if not loaded_frames:
+            raise ValueError(
+                "Could not load any market data for the selected symbols. "
+                "Upload matching CSVs or check Fyers configuration."
+            )
+
+        _send(group, {
+            "type": "status",
+            "status": "running",
+            "message": f"Loaded {len(loaded_frames)} symbols. Starting {total} trials.",
+            "total_trials": total,
+            "loaded_symbols": list(loaded_frames.keys()),
+        })
+
+        # Detect indicators that the sweep targets but that are currently
+        # `enabled: false`. The per-trial YAML helper flips them on for the
+        # run, and we both persist + stream the list so the UI can warn.
+        auto_enabled = _compute_auto_enabled_indicators(
+            param_space, str(settings.INDICATORS_CONFIG_PATH),
+        )
+        if auto_enabled:
+            try:
+                snapshot = dict(opt_run.config_snapshot or {})
+                meta = dict(snapshot.get("__opt_meta__") or {})
+                meta["auto_enabled_indicators"] = auto_enabled
+                snapshot["__opt_meta__"] = meta
+                opt_run.config_snapshot = snapshot
+                opt_run.save(update_fields=["config_snapshot"])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Run %s: failed to persist auto-enable meta: %s", run_id, exc)
+        _send(group, {
+            "type": "run_meta",
+            "auto_enabled_indicators": auto_enabled,
+        })
+
+        worker_count = max(1, int(opt_run.worker_count or 1))
+        ctx: Dict[str, Any] = {
+            "run_id": run_id,
+            "group": group,
+            "start_date": opt_run.start_date,
+            "end_date": opt_run.end_date,
+            "resolution": opt_run.resolution,
+            "data_dir": data_dir,
+            "objective": objective,
+            "min_trades": min_trades,
+            "indicators_path": str(settings.INDICATORS_CONFIG_PATH),
+            "trading_path": str(settings.TRADING_CONFIG_PATH),
+        }
+
+        best_value: Optional[float] = None
+        best_trial_idx: Optional[int] = None
+        stopped = False
+
+        def _absorb_trial_result(result: Dict[str, Any]) -> None:
+            """Apply a child's trial result to the run-level scoreboard.
+
+            Workers stream `trial_progress` themselves; the coordinator owns
+            `trial_completed` (run-wide best tracking, completed_trials count)
+            so the UI sees a single coherent leaderboard regardless of which
+            worker finished the trial.
+            """
+            nonlocal best_value, best_trial_idx
+            t_idx = result.get("index")
+            t_status = result.get("status", "failed")
+            t_params = result.get("params", {})
+            t_summary = result.get("summary")
+            t_metrics = result.get("metrics")
+            obj_value = result.get("objective_value")
+            t_error = result.get("error", "")
+
+            is_best = False
+            if obj_value is not None and (best_value is None or obj_value > best_value):
+                best_value = obj_value
+                best_trial_idx = t_idx
+                opt_run.best_trial_index = t_idx
+                opt_run.best_params_json = t_params
+                opt_run.best_metrics_json = t_metrics
+                opt_run.best_summary_json = t_summary
+                is_best = True
+
+            opt_run.completed_trials = (opt_run.completed_trials or 0) + 1
+            opt_run.save(update_fields=[
+                "completed_trials",
+                "best_trial_index",
+                "best_params_json",
+                "best_metrics_json",
+                "best_summary_json",
+            ])
+
+            payload: Dict[str, Any] = {
+                "type": "trial_completed",
+                "index": t_idx,
+                "total": total,
+                "params": t_params,
+                "summary": t_summary,
+                "metrics": t_metrics,
+                "objective": objective,
+                "objective_value": obj_value,
+                "is_best": is_best,
+                "best_objective_value": best_value,
+                "best_index": best_trial_idx,
+                "trial_status": t_status,
+                "completed_trials": opt_run.completed_trials,
+                "total_trials": total,
+                "progress_pct": round(opt_run.completed_trials / total * 100, 1),
+                "iteration": result.get("iteration", 0),
+                "processed_bars": result.get("processed_bars", 0),
+                "total_bars": result.get("total_bars", 0),
+                "running_pnl": round(float((t_summary or {}).get("total_pnl", 0) or 0), 2),
+                "trade_count": int(result.get("trade_count", 0) or 0),
+            }
+            if t_error:
+                payload["error_message"] = t_error
+            _send(group, payload)
+
+        if worker_count <= 1:
+            # Sequential path: behaves exactly like before but flows through the
+            # same `_run_one_trial` body so there's one code path to maintain.
+            global _POOL_FRAMES, _POOL_BASE_CONFIG
+            _POOL_FRAMES = loaded_frames
+            _POOL_BASE_CONFIG = base_config
+
+            for idx, params in enumerate(combinations):
+                log_batcher.flush()
+
+                while True:
+                    control = _read_control(OptimizationRun, run_id)
+                    if control == "stop":
+                        opt_run.status = "stopping"
+                        opt_run.save(update_fields=["status"])
+                        _send(group, {
+                            "type": "status",
+                            "status": "stopping",
+                            "message": "Stop requested",
+                        })
+                        raise _OptimizationStopped()
+                    if control == "pause":
+                        if opt_run.status != "paused":
+                            opt_run.status = "paused"
+                            opt_run.save(update_fields=["status"])
+                            _send(group, {
+                                "type": "status",
+                                "status": "paused",
+                                "message": "Paused",
+                            })
+                        time.sleep(0.5)
+                        continue
+                    if opt_run.status == "paused":
+                        opt_run.status = "running"
+                        opt_run.save(update_fields=["status"])
+                        _send(group, {
+                            "type": "status",
+                            "status": "running",
+                            "message": "Resumed",
+                        })
+                    break
+
+                result = _run_one_trial(idx, params, ctx)
+                if result.get("status") == "stopped":
+                    raise _OptimizationStopped()
+                _absorb_trial_result(result)
+        else:
+            # Parallel path: brand-new Python subprocesses via
+            # ``subprocess.Popen``. ``ProcessPoolExecutor`` is intentionally
+            # not used here -- its internal ``multiprocessing.Queue`` relies
+            # on an OS-thread feeder that breaks under Celery's gevent /
+            # eventlet pools (the symptom in the wild is
+            # ``OSError: handle is closed`` from
+            # ``multiprocessing.queues._feed``). Plain subprocesses inherit
+            # nothing from the monkey-patched parent and communicate by a
+            # one-shot stdin payload + a result file, which works regardless
+            # of the Celery pool flag.
+            import subprocess
+            import shutil
+            import pickle
+            import tempfile
+
+            _send(group, {
+                "type": "status",
+                "status": "running",
+                "message": f"Spawning {worker_count} workers (subprocess)...",
+            })
+
+            tmp_dir = Path(tempfile.mkdtemp(prefix=f"opt_run_{run_id}_"))
+            frames_path = tmp_dir / "frames.pkl"
+            try:
+                with open(frames_path, "wb") as f:
+                    pickle.dump(loaded_frames, f, protocol=pickle.HIGHEST_PROTOCOL)
+            except Exception as exc:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                raise RuntimeError(f"failed to serialize symbol data: {exc}") from exc
+
+            # In-flight bookkeeping: each entry is
+            # ``proc -> (idx, params, result_path)``.
+            in_flight: Dict[Any, Tuple[int, Dict[str, Any], Path]] = {}
+            queue: List[Tuple[int, Dict[str, Any]]] = list(enumerate(combinations))
+            last_control = "run"
+            last_control_check = 0.0
+            paused_announced = False
+
+            child_env = os.environ.copy()
+            child_env.setdefault("DJANGO_SETTINGS_MODULE", "web_platform.settings")
+            child_env.setdefault("PYTHONIOENCODING", "utf-8")
+            child_env.setdefault("PYTHONUNBUFFERED", "1")
+
+            creation_flags = 0
+            if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                creation_flags = subprocess.CREATE_NO_WINDOW
+
+            def _spawn(idx: int, params: Dict[str, Any]):
+                """Launch one worker subprocess for trial ``idx``.
+
+                The child reads its single-line JSON payload from stdin,
+                executes ``_run_one_trial``, writes the result file, and
+                exits. We pipe stdin (to send the payload) and discard
+                stdout/stderr -- engine logs would otherwise flood the
+                pipes and deadlock the child when its buffers fill up.
+                """
+                result_path = tmp_dir / f"result_{idx}.json"
+                payload = {
+                    "idx": idx,
+                    "params": params,
+                    "ctx": ctx,
+                    "base_config": base_config,
+                    "frames_path": str(frames_path),
+                    "result_path": str(result_path),
+                }
+                try:
+                    proc = subprocess.Popen(
+                        [sys.executable, "-m", "trading.optimization_worker"],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        cwd=str(settings.BASE_DIR),
+                        env=child_env,
+                        creationflags=creation_flags,
+                    )
+                    proc.stdin.write(json.dumps(payload).encode("utf-8"))
+                    proc.stdin.close()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to spawn worker for trial %s: %s", idx, exc)
+                    _absorb_trial_result({
+                        "index": idx, "status": "failed", "params": params,
+                        "error": f"spawn failed: {exc}",
+                    })
+                    return
+                in_flight[proc] = (idx, params, result_path)
+
+            def _collect_finished() -> int:
+                """Reap any subprocess that has exited; absorb its result."""
+                finished = [p for p in list(in_flight.keys()) if p.poll() is not None]
+                for proc in finished:
+                    idx, params, result_path = in_flight.pop(proc)
+                    try:
+                        if result_path.exists():
+                            with open(result_path, "r", encoding="utf-8") as f:
+                                result = json.load(f)
+                        else:
+                            result = {
+                                "index": idx, "status": "failed", "params": params,
+                                "error": f"worker exited (code {proc.returncode}) with no result file",
+                            }
+                    except Exception as exc:  # noqa: BLE001
+                        result = {
+                            "index": idx, "status": "failed", "params": params,
+                            "error": f"result parse failed: {exc}",
+                        }
+                    finally:
+                        try:
+                            if result_path.exists():
+                                result_path.unlink()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    if result.get("status") == "stopped":
+                        nonlocal_state["stopped"] = True
+                    else:
+                        _absorb_trial_result(result)
+                return len(finished)
+
+            # Closures can't rebind outer-function locals; bag stop state
+            # in a dict so `_collect_finished` can flip it.
+            nonlocal_state: Dict[str, bool] = {"stopped": False}
+
+            try:
+                while len(in_flight) < worker_count and queue:
+                    idx, params = queue.pop(0)
+                    _spawn(idx, params)
+
+                while in_flight or queue:
+                    log_batcher.flush()
+
+                    now = time.monotonic()
+                    if now - last_control_check >= 1.0:
+                        last_control_check = now
+                        last_control = _read_control(OptimizationRun, run_id) or "run"
+
+                    if last_control == "stop":
+                        nonlocal_state["stopped"] = True
+                        opt_run.status = "stopping"
+                        opt_run.save(update_fields=["status"])
+                        _send(group, {
+                            "type": "status",
+                            "status": "stopping",
+                            "message": "Stop requested",
+                        })
+                        # Children re-read the control flag on their bar loop
+                        # and exit gracefully on their own; give them a short
+                        # grace period and then hard-kill any holdouts.
+                        deadline = time.monotonic() + 8.0
+                        for proc in list(in_flight.keys()):
+                            remaining = max(0.0, deadline - time.monotonic())
+                            try:
+                                proc.wait(timeout=remaining)
+                            except subprocess.TimeoutExpired:
+                                try:
+                                    proc.kill()
+                                except Exception:  # noqa: BLE001
+                                    pass
+                        _collect_finished()
+                        break
+
+                    if last_control == "pause":
+                        if not paused_announced:
+                            paused_announced = True
+                            opt_run.status = "paused"
+                            opt_run.save(update_fields=["status"])
+                            _send(group, {
+                                "type": "status",
+                                "status": "paused",
+                                "message": "Paused (in-flight trials will finish)",
+                            })
+                    else:
+                        if paused_announced:
+                            paused_announced = False
+                            opt_run.status = "running"
+                            opt_run.save(update_fields=["status"])
+                            _send(group, {
+                                "type": "status",
+                                "status": "running",
+                                "message": "Resumed",
+                            })
+                        while len(in_flight) < worker_count and queue:
+                            idx, params = queue.pop(0)
+                            _spawn(idx, params)
+
+                    finished = _collect_finished()
+                    if not finished:
+                        # Sleep briefly under eventlet/gevent this yields to
+                        # other greenlets, so the Channels layer / log batcher
+                        # keep moving while children crunch.
+                        time.sleep(0.2)
+
+                stopped = nonlocal_state["stopped"]
+                if stopped:
+                    raise _OptimizationStopped()
+            finally:
+                # Reap anything still alive, then nuke the scratch dir.
+                for proc in list(in_flight.keys()):
+                    try:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait(timeout=2)
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        opt_run.status = "completed"
+        opt_run.completed_at = timezone.now()
+        opt_run.save()
+
+        _send(group, {
+            "type": "completed",
+            "status": "completed",
+            "best_index": best_trial_idx,
+            "best_params": opt_run.best_params_json,
+            "best_metrics": opt_run.best_metrics_json,
+            "best_summary": opt_run.best_summary_json,
+            "completed_trials": opt_run.completed_trials,
+            "total_trials": total,
+        })
+
+        logger.info(
+            "Optimization #%d completed. best=%s value=%s",
+            run_id, best_trial_idx, best_value,
+        )
+
+    except _OptimizationStopped:
+        try:
+            opt_run.refresh_from_db()
+            opt_run.status = "stopped"
+            opt_run.completed_at = timezone.now()
+            opt_run.save(update_fields=["status", "completed_at"])
+        except Exception:  # noqa: BLE001
+            pass
+        _send(group, {
+            "type": "stopped",
+            "status": "stopped",
+            "best_index": opt_run.best_trial_index,
+            "best_params": opt_run.best_params_json,
+            "best_metrics": opt_run.best_metrics_json,
+            "best_summary": opt_run.best_summary_json,
+            "completed_trials": opt_run.completed_trials,
+            "total_trials": opt_run.total_trials,
+        })
+
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Optimization #%d failed: %s\n%s", run_id, exc, traceback.format_exc())
+        try:
+            opt_run.refresh_from_db()
+            opt_run.status = "failed"
+            opt_run.error_message = str(exc)
+            opt_run.save(update_fields=["status", "error_message"])
+        except Exception:  # noqa: BLE001
+            pass
+        _send(group, {"type": "error", "message": str(exc)})
+
+    finally:
+        _detach_log_stream(log_handler)
+
+
+class _OptimizationStopped(RuntimeError):
+    """Signals graceful early termination of the optimization loop."""
+
+
+def _pool_init(loaded_frames: Dict[str, Any], base_config: Dict[str, Any]) -> None:
+    """ProcessPoolExecutor initializer.
+
+    Runs **once per child process** when the pool starts:
+    - Boots Django so models, settings and channels are usable.
+    - Closes any DB connection handles inherited from the parent so each
+      worker opens its own (otherwise SQLite/Postgres can wedge under load).
+    - Caches the preloaded symbol dataframes and base config in module-level
+      globals so subsequent trials on this worker pay zero load cost.
+    """
+    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "web_platform.settings")
+    try:
+        import django
+        django.setup()
+        from django.db import connections
+        connections.close_all()
+    except Exception as exc:  # noqa: BLE001
+        print(f"_pool_init: django setup failed: {exc}")
+
+    global _POOL_FRAMES, _POOL_BASE_CONFIG
+    _POOL_FRAMES = loaded_frames
+    _POOL_BASE_CONFIG = base_config
+
+
+def _run_one_trial(
+    idx: int, params: Dict[str, Any], ctx: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Execute a single optimization trial.
+
+    Designed to be pickled and submitted to a ``ProcessPoolExecutor``: all
+    inputs are plain dicts and all heavy state (dataframes, base config)
+    comes from module-level globals populated by ``_pool_init``. Streams
+    ``trial_started`` / ``trial_progress`` payloads to the
+    ``optimization_<run_id>`` channels group directly so the UI updates in
+    real time regardless of which worker picked the trial up.
+
+    Returns a dict consumed by the coordinator to update the run-level
+    scoreboard and broadcast ``trial_completed``.
+    """
+    from django.conf import settings
+    from django.db import connections
+    from trading.models import OptimizationRun, OptimizationTrial
+    from engine.bridge import (
+        build_engine,
+        create_backtest_generators,
+        get_backtest_summary,
+        load_indicators_from_config_paths,
+        run_backtest_iteration,
+    )
+
+    loaded_frames = _POOL_FRAMES
+    base_config = _POOL_BASE_CONFIG
+    if loaded_frames is None or base_config is None:
+        return {
+            "index": idx,
+            "status": "failed",
+            "params": params,
+            "error": "Trial context not initialized",
+        }
+
+    group = ctx["group"]
+    run_id = ctx["run_id"]
+
+    try:
+        connections.close_if_unusable_or_obsolete()
+    except Exception:  # noqa: BLE001
+        pass
+
+    trial_config = _build_trial_config(base_config, params)
+
+    try:
+        trial, _ = OptimizationTrial.objects.update_or_create(
+            run_id=run_id, index=idx,
+            defaults={
+                "params_json": params,
+                "status": "running",
+                "started_at": timezone.now(),
+                "error_message": "",
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Trial %s row create failed: %s", idx, exc)
+        return {
+            "index": idx,
+            "status": "failed",
+            "params": params,
+            "error": str(exc),
+        }
+
+    _send(group, {
+        "type": "trial_started",
+        "index": idx,
+        "params": params,
+    })
+
+    if _read_control(OptimizationRun, run_id) == "stop":
+        trial.status = "skipped"
+        trial.error_message = "Stopped by user"
+        trial.completed_at = timezone.now()
+        trial.save()
+        return {"index": idx, "status": "stopped", "params": params}
+
+    # Any param paths under `indicators.*` need to flow into
+    # ``indicators_config.yaml`` (the file the IndicatorLoader actually reads),
+    # not just the trading_config snapshot. We materialize a per-trial copy of
+    # the indicators YAML with those overrides applied and feed that path to
+    # the loader. Falls back to the global path when the trial only sweeps
+    # non-indicator parameters.
+    indicators_yaml_override = _maybe_build_indicator_yaml(idx, params, ctx)
+    indicators_path_for_trial = indicators_yaml_override or ctx["indicators_path"]
+
+    try:
+        engine = build_engine(trial_config)
+        load_indicators_from_config_paths(
+            engine,
+            indicators_path_for_trial,
+            ctx["trading_path"],
+        )
+
+        generators = create_backtest_generators(
+            list(loaded_frames.keys()),
+            ctx["start_date"],
+            ctx["end_date"],
+            ctx["resolution"],
+            data_dir=ctx["data_dir"],
+            dataframes=loaded_frames,
+        )
+        if not generators:
+            raise ValueError("No data generators created for trial")
+
+        allow_buy = trial_config.get("trading", {}).get("allow_buy", True)
+        allow_sell = trial_config.get("trading", {}).get("allow_sell", False)
+
+        total_bars = sum(len(g.full_data) for g in generators.values())
+
+        _send(group, {
+            "type": "trial_progress",
+            "index": idx,
+            "iteration": 0,
+            "processed_bars": 0,
+            "total_bars": total_bars,
+            "progress_pct": 0.0,
+            "running_pnl": 0.0,
+            "trade_count": 0,
+            "open_positions": [],
+            "latest_results": [],
+            "summary": None,
+            "metrics": None,
+        })
+
+        trial_seen_orders: Set[int] = set()
+        iteration = 0
+        processed_bars = 0
+        last_push = 0.0
+        PUSH_EVERY_SEC = 0.4
+        stop_requested = False
+
+        while True:
+            control = _read_control(OptimizationRun, run_id)
+            if control == "stop":
+                stop_requested = True
+                break
+            if control == "pause":
+                time.sleep(0.5)
+                continue
+
+            iteration += 1
+            results = run_backtest_iteration(
+                engine, generators, trial_config,
+                allow_buy=allow_buy, allow_sell=allow_sell,
+            )
+            processed_bars = sum(g.current_index for g in generators.values())
+            all_done = all(g.is_complete() for g in generators.values())
+
+            now = time.monotonic()
+            if all_done or (now - last_push) >= PUSH_EVERY_SEC:
+                last_push = now
+
+                new_trades = _collect_new_trial_trades(engine, trial_seen_orders)
+
+                try:
+                    partial = get_backtest_summary(engine)
+                    partial_summary = partial["summary"]
+                    partial_metrics = partial["metrics"]
+                    running_pnl = float(partial_summary.get("total_pnl", 0) or 0)
+                    trade_count = int(partial_metrics.get("total_trades", 0) or 0)
+                except Exception:  # noqa: BLE001
+                    partial_summary = None
+                    partial_metrics = None
+                    closed_df = engine.get_closed_orders()
+                    running_pnl = (
+                        float(closed_df["pnl"].sum())
+                        if closed_df is not None and not closed_df.empty else 0.0
+                    )
+                    trade_count = (
+                        len(closed_df) if closed_df is not None and not closed_df.empty else 0
+                    )
+
+                open_positions = _serialize_open_positions(engine.get_open_positions())
+
+                symbol_ticks: List[Dict[str, Any]] = []
+                latest_bar_time: Optional[str] = None
+                for r in results:
+                    ct_iso = None
+                    ct_raw = r.get("current_time")
+                    if ct_raw is not None:
+                        aware = _to_aware(ct_raw)
+                        if aware is not None:
+                            ct_iso = aware.isoformat()
+                            if latest_bar_time is None or ct_iso > latest_bar_time:
+                                latest_bar_time = ct_iso
+                    symbol_ticks.append({
+                        "symbol": r.get("symbol", ""),
+                        "signal": r.get("final_signal", "HOLD"),
+                        "price": float(r.get("current_price", 0) or 0),
+                        "time": ct_iso,
+                    })
+
+                pct = (processed_bars / total_bars * 100) if total_bars else 0.0
+                payload: Dict[str, Any] = {
+                    "type": "trial_progress",
+                    "index": idx,
+                    "iteration": iteration,
+                    "processed_bars": processed_bars,
+                    "total_bars": total_bars,
+                    "progress_pct": round(pct, 1),
+                    "running_pnl": round(running_pnl, 2),
+                    "trade_count": trade_count,
+                    "open_positions": open_positions,
+                    "bar_time": latest_bar_time,
+                    "latest_results": symbol_ticks,
+                    "summary": partial_summary,
+                    "metrics": partial_metrics,
+                }
+                if new_trades:
+                    payload["new_trades"] = new_trades
+                _send(group, payload)
+            if all_done:
+                break
+
+        if stop_requested:
+            trial.status = "skipped"
+            trial.error_message = "Stopped by user"
+            trial.completed_at = timezone.now()
+            trial.save()
+            return {"index": idx, "status": "stopped", "params": params}
+
+        tail_trades = _collect_new_trial_trades(engine, trial_seen_orders)
+        if tail_trades:
+            _send(group, {
+                "type": "trial_progress",
+                "index": idx,
+                "iteration": iteration,
+                "processed_bars": processed_bars,
+                "total_bars": total_bars,
+                "progress_pct": 100.0,
+                "new_trades": tail_trades,
+            })
+
+        summary_data = get_backtest_summary(engine)
+        summary = summary_data["summary"]
+        metrics = summary_data["metrics"]
+        trade_count = int(metrics.get("total_trades", 0))
+
+        min_trades = int(ctx.get("min_trades", 0) or 0)
+        if trade_count < min_trades:
+            trial.status = "skipped"
+            obj_value = None
+        else:
+            obj_value = _extract_objective(ctx.get("objective", "total_pnl"), summary, metrics)
+            trial.status = "done"
+            trial.objective_value = obj_value
+
+        trial.summary_json = summary
+        trial.metrics_json = metrics
+        trial.total_trades = trade_count
+        trial.total_pnl = float(summary.get("total_pnl", 0) or 0)
+        trial.returns_pct = float(summary.get("returns_pct", 0) or 0)
+        trial.win_rate = float(metrics.get("win_rate", 0) or 0)
+        trial.profit_factor = float(metrics.get("profit_factor", 0) or 0)
+        trial.expectancy = float(metrics.get("expectancy", 0) or 0)
+        trial.max_win = float(metrics.get("max_win", 0) or 0)
+        trial.max_loss = float(metrics.get("max_loss", 0) or 0)
+        trial.completed_at = timezone.now()
+        trial.save()
+
+        return {
+            "index": idx,
+            "status": trial.status,
+            "params": params,
+            "summary": summary,
+            "metrics": metrics,
+            "objective_value": obj_value,
+            "iteration": iteration,
+            "processed_bars": processed_bars,
+            "total_bars": total_bars,
+            "trade_count": trade_count,
+        }
+
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Trial %s failed: %s\n%s", idx, exc, traceback.format_exc())
+        try:
+            trial.status = "failed"
+            trial.error_message = str(exc)
+            trial.completed_at = timezone.now()
+            trial.save()
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "index": idx,
+            "status": "failed",
+            "params": params,
+            "error": str(exc),
+        }
+    finally:
+        if indicators_yaml_override:
+            try:
+                os.unlink(indicators_yaml_override)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _compute_auto_enabled_indicators(
+    parameter_space: List[Dict[str, Any]],
+    indicators_yaml_path: str,
+) -> List[str]:
+    """Return indicator names that the sweep would silently auto-enable.
+
+    Cross-reference each ``indicators.<name>.*`` path in the parameter space
+    with the current ``enabled`` flag in ``indicators_config.yaml``. Names that
+    show up in the sweep but are ``enabled: false`` today are the ones the
+    per-trial YAML will flip on; the UI shows a notice listing them. Names that
+    are already enabled don't need a notice (the user didn't change anything
+    for them).
+    """
+    swept: Set[str] = set()
+    for entry in parameter_space or []:
+        path = (entry or {}).get("path", "") or ""
+        if not path.startswith("indicators."):
+            continue
+        parts = path.split(".")
+        if len(parts) >= 2 and parts[1]:
+            swept.add(parts[1])
+
+    if not swept:
+        return []
+
+    try:
+        import yaml as _yaml
+        with open(indicators_yaml_path, "r", encoding="utf-8") as f:
+            ind_cfg = _yaml.safe_load(f) or {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Unable to read indicators_config.yaml: %s", exc)
+        return []
+
+    cur = (ind_cfg.get("indicators") or {})
+    auto_enabled = sorted(
+        name for name in swept
+        if not bool((cur.get(name) or {}).get("enabled", False))
+    )
+    return auto_enabled
+
+
+def _maybe_build_indicator_yaml(
+    idx: int, params: Dict[str, Any], ctx: Dict[str, Any],
+) -> Optional[str]:
+    """Materialize a per-trial ``indicators_config.yaml`` if needed.
+
+    The IndicatorLoader reads tunable parameters from the file at
+    ``indicators_config.yaml``, NOT from the in-memory trading config dict
+    that the optimization task patches with overrides. To make
+    ``indicators.<name>.weight`` and ``indicators.<name>.params.<key>`` sweeps
+    actually take effect, we load the base YAML, apply each indicator-scoped
+    override on top, and write the result to a temp file whose path we return.
+
+    Returns ``None`` if the trial has no indicator overrides, signalling that
+    the caller should keep using the global ``indicators_config.yaml``.
+    """
+    indicator_overrides = {
+        k: v for k, v in (params or {}).items() if k.startswith("indicators.")
+    }
+    if not indicator_overrides:
+        return None
+
+    import yaml as _yaml
+    import tempfile
+
+    base_path = ctx.get("indicators_path")
+    if not base_path:
+        return None
+
+    try:
+        with open(base_path, "r", encoding="utf-8") as f:
+            ind_cfg = _yaml.safe_load(f) or {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Trial %s: failed to read indicators_config.yaml: %s", idx, exc)
+        return None
+
+    indicator_names_touched: Set[str] = set()
+    for path, value in indicator_overrides.items():
+        _set_dotted(ind_cfg, path, value)
+        # path looks like `indicators.<name>.<...>` — capture the <name>.
+        parts = path.split(".")
+        if len(parts) >= 2:
+            indicator_names_touched.add(parts[1])
+
+    # Force-enable every indicator the trial is sweeping. Sweeping a `weight`
+    # or `params.*` for an indicator that's `enabled: false` in the source
+    # YAML would otherwise be a silent no-op: IndicatorLoader skips disabled
+    # indicators entirely, so every trial would produce identical results.
+    indicators_block = ind_cfg.setdefault("indicators", {})
+    for name in indicator_names_touched:
+        block = indicators_block.setdefault(name, {})
+        if not block.get("enabled", False):
+            block["enabled"] = True
+
+    try:
+        tmpf = tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", suffix=f"_ind_t{idx}.yaml", delete=False,
+        )
+        _yaml.safe_dump(ind_cfg, tmpf)
+        tmpf.close()
+        return tmpf.name
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Trial %s: failed to write trial indicators yaml: %s", idx, exc)
+        return None
+
+
+def _resolve_parameter_space(space: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Normalise each space entry to ``{path, values: [list of values]}``.
+
+    Accepts either ``values: [...]`` directly or a numeric range described as
+    ``min/max/step``. Range bounds are inclusive on the ``min`` side and
+    expanded floats are rounded to 6 decimal places to avoid jitter when
+    rendering them back in the UI.
+    """
+    out: List[Dict[str, Any]] = []
+    for entry in space:
+        path = str(entry.get("path", "")).strip()
+        if not path:
+            continue
+        if entry.get("values"):
+            values = list(entry["values"])
+        else:
+            try:
+                lo = float(entry.get("min"))
+                hi = float(entry.get("max"))
+                step = float(entry.get("step") or 0)
+            except (TypeError, ValueError):
+                continue
+            if step <= 0 or hi < lo:
+                continue
+            values = []
+            v = lo
+            # `<= hi + step/2` handles the typical float drift on the last tick.
+            while v <= hi + step / 2.0:
+                values.append(round(v, 6))
+                v += step
+        if not values:
+            continue
+        param_type = entry.get("type") or "float"
+        if param_type == "int":
+            values = [int(round(float(v))) for v in values]
+        elif param_type == "bool":
+            values = [bool(v) for v in values]
+        out.append({
+            "path": path,
+            "values": values,
+            "type": param_type,
+        })
+    return out
+
+
+def _grid_combinations(
+    space: List[Dict[str, Any]], max_trials: int,
+) -> List[Dict[str, Any]]:
+    from itertools import product
+
+    paths = [p["path"] for p in space]
+    value_lists = [p["values"] for p in space]
+    combos: List[Dict[str, Any]] = []
+    for combo in product(*value_lists):
+        combos.append(dict(zip(paths, combo)))
+        if max_trials and len(combos) >= max_trials:
+            break
+    return combos
+
+
+def _random_combinations(
+    space: List[Dict[str, Any]], max_trials: int,
+) -> List[Dict[str, Any]]:
+    import random
+
+    paths = [p["path"] for p in space]
+    value_lists = [p["values"] for p in space]
+    seen: set = set()
+    combos: List[Dict[str, Any]] = []
+    max_possible = 1
+    for vl in value_lists:
+        max_possible *= max(len(vl), 1)
+    target = min(max_trials or max_possible, max_possible)
+    attempts = 0
+    while len(combos) < target and attempts < target * 10:
+        attempts += 1
+        combo = tuple(random.choice(vl) for vl in value_lists)
+        if combo in seen:
+            continue
+        seen.add(combo)
+        combos.append(dict(zip(paths, combo)))
+    return combos
+
+
+def _build_trial_config(
+    base_config: Dict[str, Any], overrides: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Deep-copy ``base_config`` and apply each dotted-path override.
+
+    Numeric overrides coming back from JSON arrive as Python primitives so we
+    set them as-is; ``_set_dotted`` creates intermediate dicts when a path
+    crosses a missing branch.
+    """
+    import copy
+    cfg = copy.deepcopy(base_config)
+    cfg.setdefault("backtest", {})
+    cfg["backtest"]["enabled"] = True
+    for path, value in overrides.items():
+        _set_dotted(cfg, path, value)
+    return cfg
+
+
+def _set_dotted(d: Dict[str, Any], path: str, value: Any) -> None:
+    parts = [p for p in path.split(".") if p]
+    if not parts:
+        return
+    cur = d
+    for part in parts[:-1]:
+        nxt = cur.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[part] = nxt
+        cur = nxt
+    cur[parts[-1]] = value
+
+
+def _extract_objective(
+    objective: str, summary: Dict[str, Any], metrics: Dict[str, Any],
+) -> Optional[float]:
+    if objective == "total_pnl":
+        return float(summary.get("total_pnl", 0) or 0)
+    if objective == "returns_pct":
+        return float(summary.get("returns_pct", 0) or 0)
+    if objective == "win_rate":
+        return float(metrics.get("win_rate", 0) or 0)
+    if objective == "profit_factor":
+        return float(metrics.get("profit_factor", 0) or 0)
+    if objective == "expectancy":
+        return float(metrics.get("expectancy", 0) or 0)
+    if objective == "net_profit":
+        # Fall back to total_pnl minus total_charges when 'net_profit' is not
+        # surfaced directly by the summary.
+        pnl = float(summary.get("total_pnl", 0) or 0)
+        charges = float(metrics.get("total_charges", 0) or 0)
+        return pnl - charges
+    return float(summary.get("total_pnl", 0) or 0)
+
+
+def _load_symbol_dataframe(
+    *,
+    loader,
+    symbol: str,
+    start_date: str,
+    end_date: str,
+    resolution: str,
+    data_dir: str,
+):
+    """Resolve a symbol's data the same way the backtest task does."""
+    from pathlib import Path
+    candidates = [symbol, symbol.replace(":", "_").replace("/", "_")]
+    for name in candidates:
+        csv_path = Path(data_dir) / f"{name}.csv"
+        if csv_path.exists():
+            try:
+                return loader.load_from_csv(str(csv_path))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("CSV load failed for %s: %s", symbol, exc)
+                break
+    try:
+        return loader.load_symbol_data(symbol, start_date, end_date, resolution)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Live load failed for %s: %s", symbol, exc)
+        return None
+
+
 # ── helpers ──────────────────────────────────────────────────
 
 def _resolve_live_feed_window(config: Dict[str, Any]) -> Tuple[str, str, str]:
@@ -1101,6 +2226,66 @@ def _persist_new_live_trades(
         parent=session, engine=engine, saved_order_ids=saved_order_ids,
         trade_model=LiveTrade, parent_field="session",
     )
+
+
+def _collect_new_trial_trades(engine, seen_ids: Set[int]) -> List[Dict[str, Any]]:
+    """Return chart-ready dicts for any closed trade not seen before.
+
+    Optimization trials run thousands of fills across many parameter sweeps,
+    so we deliberately do **not** persist them - the UI just streams them
+    over the WebSocket the same way the live backtest panel does.
+    """
+    closed = engine.get_closed_orders()
+    if closed is None or closed.empty:
+        return []
+
+    out: List[Dict[str, Any]] = []
+    for _, row in closed.iterrows():
+        order_id = int(row["order_id"])
+        if order_id in seen_ids:
+            continue
+        seen_ids.add(order_id)
+
+        trade_type = str(row["type"])
+        entry_price = float(row["entry_price"])
+        exit_price = float(row["exit_price"])
+        pnl = float(row["pnl"])
+        quantity = int(row["quantity"])
+
+        if trade_type == "LONG":
+            return_pct = ((exit_price - entry_price) / entry_price) * 100 if entry_price else 0
+        else:
+            return_pct = ((entry_price - exit_price) / entry_price) * 100 if entry_price else 0
+
+        entry_dt = _to_aware(row.get("entry_time"))
+        exit_dt = _to_aware(row.get("exit_time"))
+        if entry_dt and exit_dt:
+            secs = int((exit_dt - entry_dt).total_seconds())
+            h, rem = divmod(abs(secs), 3600)
+            m, s = divmod(rem, 60)
+            duration = f"{h:02d}:{m:02d}:{s:02d}"
+        else:
+            duration = "N/A"
+
+        out.append({
+            "order_id": order_id,
+            "symbol": str(row["symbol"]),
+            "trade_type": trade_type,
+            "entry_price": entry_price,
+            "exit_price": exit_price,
+            "quantity": quantity,
+            "pnl": pnl,
+            "return_pct": round(return_pct, 2),
+            "total_charges": float(row.get("total_charges", 0.0)),
+            "net_profit": float(row.get("net_profit", pnl)),
+            "is_paper": bool(row.get("paper_trade", False)),
+            "duration": duration,
+            "entry_reason": str(row.get("entry_reason", "N/A")),
+            "exit_reason": str(row.get("exit_reason", "N/A")),
+            "entry_time": entry_dt.isoformat() if entry_dt else None,
+            "exit_time": exit_dt.isoformat() if exit_dt else None,
+        })
+    return out
 
 
 def _persist_trades_generic(

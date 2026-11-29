@@ -11,5 +11,8 @@ urlpatterns = [
     path("live/", views.live_trading_page, name="live_trading"),
     path("live/sessions/", views.live_sessions_page, name="live_sessions"),
     path("live/sessions/<int:session_id>/", views.live_session_detail_page, name="live_session_detail"),
+    path("optimization/", views.optimization_page, name="optimization"),
+    path("optimization/results/", views.optimization_results_page, name="optimization_results"),
+    path("optimization/results/<int:run_id>/", views.optimization_detail_page, name="optimization_detail"),
     path("config/", views.config_page, name="config"),
 ]

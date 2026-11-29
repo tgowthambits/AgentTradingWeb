@@ -1,7 +1,7 @@
 {# Expects: textarea_id — target textarea for Apply / Save #}
 <div class="flex flex-wrap items-center justify-between gap-2 gap-y-2">
   <p class="text-xs opacity-60 max-w-[14rem] sm:max-w-none m-0">
-    Fyers option chain: pick one put and one call, or edit the list below.
+    Fyers option chain: click cells to select multiple puts and calls, or edit the list below.
   </p>
   <button type="button"
           class="btn btn-outline btn-sm shrink-0 js-open-option-chain"
@@ -55,6 +55,7 @@
 
     <div class="px-4 py-3 border-t border-base-300 flex flex-wrap items-center gap-3 shrink-0 bg-base-200/40">
       <div id="oc-selection" class="text-xs font-mono flex-1 min-w-[12rem] opacity-80"></div>
+      <button type="button" id="oc-clear" class="btn btn-ghost btn-xs">Clear</button>
       <div class="flex items-center gap-2 text-xs">
         <label class="flex items-center gap-1 opacity-70">Lot PE
           <input type="number" id="oc-lot-pe" class="input input-bordered input-xs w-14" value="20" min="1" />

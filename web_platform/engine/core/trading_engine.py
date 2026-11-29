@@ -1400,16 +1400,16 @@ class TradingEngine:
             pnl = (order_entry_price_for_pnl - price) * exit_quantity
         
         # OPTIONAL HARD-CEILING CAP: only rewrites the booked loss if a hard
-        # ceiling is configured AND the actual loss exceeds it. Without a
-        # ceiling we leave the real exit price/PnL untouched so the trade row
-        # reflects what actually happened (no synthetic "-max" loss anymore).
+        # ceiling is configured AND the actual loss exceeds it. Skipped during
+        # backtest so the UI and summary reflect the real simulated exit.
         max_loss_target = position.get('max_loss_per_trade')
         max_loss_ceiling = position.get('max_loss_per_trade_max')
         is_sl_exit = bool(reason and (
             'stop loss' in reason.lower() or 'breakeven stop' in reason.lower()
         ))
         if (
-            max_loss_ceiling is not None
+            not backtest_mode
+            and max_loss_ceiling is not None
             and pnl < 0
             and is_sl_exit
             and abs(pnl) > max_loss_ceiling

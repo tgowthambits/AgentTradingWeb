@@ -53,6 +53,7 @@ uv run celery -A web_platform worker --loglevel=info --pool=eventlet
 celery -A web_platform worker --loglevel=info
 ```
 
+
 Redis must already be up. That's it — start a backtest in the UI and you'll
 see progress stream live from the worker into the browser.
 

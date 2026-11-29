@@ -67,6 +67,19 @@ DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": BASE_DIR / "db.sqlite3",
+        # Optimization runs may spawn several worker subprocesses that each
+        # persist their own trial rows concurrently. Bump the busy timeout
+        # (default 5s) and switch to WAL so reader/writer contention doesn't
+        # raise "database is locked" under load.
+        "OPTIONS": {
+            "timeout": 30,
+            "transaction_mode": "IMMEDIATE",
+            "init_command": (
+                "PRAGMA journal_mode=WAL;"
+                "PRAGMA synchronous=NORMAL;"
+                "PRAGMA busy_timeout=30000;"
+            ),
+        },
     }
 }
 

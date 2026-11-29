@@ -1,0 +1,188 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Optimization Results - Trading Platform{% endblock %}
+
+{# Widescreen users get a wider content cap so the 12-column runs table
+   fits without horizontal scroll. #}
+{% block main_width %}max-w-[1800px]{% endblock %}
+
+{% block extra_head %}
+<style>
+  /* Keep short numeric/status/date columns on a single line; let the few
+     long-string columns (Name, Symbols, Date Range) cap their width and
+     ellipsize so the whole table fits the viewport without h-scroll. */
+  .opt-runs-table th,
+  .opt-runs-table td {
+    white-space: nowrap;
+  }
+  .opt-runs-table td.col-wrap,
+  .opt-runs-table th.col-wrap {
+    white-space: normal;
+    word-break: break-word;
+  }
+  .opt-runs-table .col-name    { max-width: 220px; }
+  .opt-runs-table .col-symbols { max-width: 240px; }
+  .opt-runs-table .col-range   { max-width: 200px; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="flex flex-col gap-6">
+
+  <div class="flex items-center justify-between gap-3 flex-wrap">
+    <h1 class="text-lg font-semibold">Optimization Runs</h1>
+    <div class="flex items-center gap-3 flex-wrap">
+      <span id="opt-runs-updated" class="text-xs opacity-50">Loading...</span>
+      <button type="button" id="btn-refresh-opt-runs" class="btn btn-ghost btn-xs">Refresh</button>
+      <a href="{% url 'optimization' %}" class="btn btn-primary btn-sm">New Optimization</a>
+    </div>
+  </div>
+
+  <div class="bg-base-200 border border-base-300 rounded-lg">
+    <div class="overflow-x-auto">
+      <table class="table table-sm opt-runs-table">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th class="col-name">Name</th>
+            <th>Status</th>
+            <th>Method</th>
+            <th>Objective</th>
+            <th>Best Value</th>
+            <th>Best PnL</th>
+            <th>Progress</th>
+            <th class="col-symbols">Symbols</th>
+            <th class="col-range">Date Range</th>
+            <th>Created</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="opt-runs-table-body">
+          <tr><td colspan="12" class="text-center opacity-40 py-8">Loading...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const tbody = document.getElementById("opt-runs-table-body");
+  const updatedEl = document.getElementById("opt-runs-updated");
+  const btnRefresh = document.getElementById("btn-refresh-opt-runs");
+
+  const ACTIVE = new Set(["pending", "running", "paused", "stopping"]);
+  let timer = null;
+
+  function badgeFor(status) {
+    const map = {
+      completed: "badge-success",
+      running: "badge-warning",
+      paused: "badge-ghost",
+      pending: "badge-info",
+      stopping: "badge-ghost",
+      stopped: "badge-ghost",
+      failed: "badge-error",
+    };
+    return `<span class="badge ${map[status] || 'badge-ghost'} badge-xs">${status}</span>`;
+  }
+
+  function pnlCell(val) {
+    if (val === null || val === undefined || val === "") return "--";
+    const n = parseFloat(val) || 0;
+    const cls = n >= 0 ? "pnl-positive" : "pnl-negative";
+    const sign = n >= 0 ? "+" : "";
+    return `<span class="font-mono text-sm ${cls}">${sign}${n.toFixed(2)}</span>`;
+  }
+
+  function fmtDate(iso) {
+    if (!iso) return "--";
+    try {
+      const d = new Date(iso);
+      return d.toLocaleString(undefined, { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+    } catch { return iso; }
+  }
+
+  function truncate(s, n) {
+    if (!s) return "";
+    return s.length > n ? s.slice(0, n) + "…" : s;
+  }
+
+  function progressCell(run) {
+    const total = run.total_trials || 0;
+    const done = run.completed_trials || 0;
+    if (ACTIVE.has(run.status)) {
+      const pct = total > 0 ? (done / total * 100) : 0;
+      return `
+        <div class="flex items-center gap-2 min-w-32">
+          <progress class="progress progress-primary w-20" value="${pct}" max="100"></progress>
+          <span class="text-xs opacity-60 font-mono">${done}/${total}</span>
+        </div>`;
+    }
+    return `<span class="text-xs opacity-60 font-mono">${done} / ${total}</span>`;
+  }
+
+  function render(runs) {
+    if (!runs.length) {
+      tbody.innerHTML = `
+        <tr><td colspan="12" class="text-center py-12 opacity-40">
+          No optimization runs yet. <a href="{% url 'optimization' %}" class="link link-primary">Run one now</a>.
+        </td></tr>`;
+      return;
+    }
+    tbody.innerHTML = runs.map(r => {
+      const bestVal = r.best_metrics_json ? (r.best_metrics_json.total_trades !== undefined ? null : null) : null;
+      const bestPnl = r.best_summary_json ? r.best_summary_json.total_pnl : null;
+      const objective = r.objective || "--";
+      const objVal = (r.best_metrics_json && r.objective)
+        ? (r.objective in r.best_metrics_json
+            ? r.best_metrics_json[r.objective]
+            : (r.best_summary_json ? r.best_summary_json[r.objective] : null))
+        : null;
+      const symbols = Array.isArray(r.symbols) ? r.symbols.join(", ") : "";
+      return `
+        <tr data-id="${r.id}" data-status="${r.status}">
+          <td><a href="/optimization/results/${r.id}/" class="link link-hover font-mono">#${r.id}</a></td>
+          <td class="text-xs col-wrap col-name" title="${r.name || ''}">${r.name || '--'}</td>
+          <td>${badgeFor(r.status)}</td>
+          <td class="text-xs">${r.method}</td>
+          <td class="text-xs">${objective}</td>
+          <td class="text-xs font-mono">${objVal !== null && objVal !== undefined ? parseFloat(objVal).toFixed(2) : '--'}</td>
+          <td>${bestPnl !== null ? pnlCell(bestPnl) : '--'}</td>
+          <td>${progressCell(r)}</td>
+          <td class="text-xs col-wrap col-symbols" title="${symbols}">${symbols || '--'}</td>
+          <td class="text-xs col-wrap col-range">${truncate(r.start_date, 16)} → ${truncate(r.end_date, 16)}</td>
+          <td class="text-xs opacity-50">${fmtDate(r.created_at)}</td>
+          <td><a href="/optimization/results/${r.id}/" class="btn btn-ghost btn-xs">Details</a></td>
+        </tr>`;
+    }).join("");
+  }
+
+  async function refresh() {
+    try {
+      const resp = await fetch("/api/optimization/runs/");
+      if (!resp.ok) return;
+      const runs = await resp.json();
+      render(runs);
+      const hasActive = runs.some(r => ACTIVE.has(r.status));
+      updatedEl.textContent = `Updated ${new Date().toLocaleTimeString()}${hasActive ? ' — live' : ''}`;
+      schedule(hasActive);
+    } catch (e) {
+      updatedEl.textContent = "Update failed";
+      schedule(false);
+    }
+  }
+
+  function schedule(active) {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(refresh, active ? 2000 : 15000);
+  }
+
+  btnRefresh.addEventListener("click", refresh);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") refresh();
+  });
+  refresh();
+})();
+</script>
+{% endblock %}

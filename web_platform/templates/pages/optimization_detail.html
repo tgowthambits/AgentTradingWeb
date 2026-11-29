@@ -1,0 +1,214 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Optimization #{{ run.pk }} - Trading Platform{% endblock %}
+
+{% block content %}
+<div class="flex flex-col gap-6" data-run-id="{{ run.pk }}" id="opt-detail-root">
+
+  <div class="flex items-center justify-between gap-3 flex-wrap">
+    <div class="flex items-center gap-3 flex-wrap">
+      <h1 class="text-lg font-semibold">Optimization #{{ run.pk }}</h1>
+      <span id="od-status-badge" class="badge badge-ghost badge-sm">{{ run.status }}</span>
+      <span class="text-xs opacity-60">
+        {{ run.method }} • objective: <span class="font-mono">{{ run.objective }}</span>
+      </span>
+    </div>
+    <div class="flex items-center gap-2">
+      <span id="od-updated" class="text-xs opacity-50"></span>
+      <a href="{% url 'optimization_results' %}" class="btn btn-ghost btn-xs">All Runs</a>
+    </div>
+  </div>
+
+  <div id="od-auto-enabled-notice"
+       class="alert alert-warning text-xs py-2 hidden"
+       role="status">
+    <span>Auto-enabled for this run: <span id="od-auto-enabled-list" class="font-mono"></span></span>
+  </div>
+
+  <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+    <div class="bg-base-200 border border-base-300 rounded-lg p-4">
+      <div class="text-xs opacity-60 mb-1">Progress</div>
+      <progress id="od-progress-bar" class="progress progress-primary w-full" value="{{ run.progress_pct }}" max="100"></progress>
+      <div class="flex items-center justify-between mt-1 text-xs">
+        <span id="od-progress-text" class="font-mono">{{ run.progress_pct }}%</span>
+        <span id="od-trials-text" class="font-mono opacity-60">{{ run.completed_trials }} / {{ run.total_trials }} trials</span>
+      </div>
+      <div id="od-controls" class="flex gap-2 mt-3 {% if run.status not in 'running paused stopping' %}hidden{% endif %}">
+        <button type="button" id="od-btn-pause" class="btn btn-ghost btn-xs flex-1 {% if run.status == 'paused' %}hidden{% endif %}">Pause</button>
+        <button type="button" id="od-btn-resume" class="btn btn-ghost btn-xs flex-1 {% if run.status != 'paused' %}hidden{% endif %}">Resume</button>
+        <button type="button" id="od-btn-stop" class="btn btn-error btn-xs flex-1">Stop</button>
+      </div>
+    </div>
+
+    <div class="bg-base-200 border border-base-300 rounded-lg p-4">
+      <div class="text-xs opacity-60 mb-1">Configuration</div>
+      <div class="text-sm">
+        <div><span class="opacity-60">Symbols:</span> <span class="font-mono">{{ run.symbols|length }}</span></div>
+        <div><span class="opacity-60">Range:</span> <span class="font-mono text-xs">{{ run.start_date }} → {{ run.end_date }}</span></div>
+        <div><span class="opacity-60">Resolution:</span> <span class="font-mono">{{ run.resolution }}</span></div>
+        <div><span class="opacity-60">Max Trials:</span> <span class="font-mono">{{ run.max_trials }}</span></div>
+        <div><span class="opacity-60">Min Trades:</span> <span class="font-mono">{{ run.min_trades }}</span></div>
+      </div>
+    </div>
+
+    <div class="bg-base-200 border border-base-300 rounded-lg p-4">
+      <div class="flex items-center justify-between">
+        <div class="text-xs opacity-60 mb-1">Best Trial</div>
+        <span id="od-best-index" class="badge badge-success badge-xs {% if run.best_trial_index is None %}hidden{% endif %}">
+          #{{ run.best_trial_index }}
+        </span>
+      </div>
+      <div class="grid grid-cols-2 gap-2 mt-2">
+        <div>
+          <div class="text-xs opacity-60">PnL</div>
+          <div id="od-best-pnl" class="font-mono text-sm">--</div>
+        </div>
+        <div>
+          <div class="text-xs opacity-60">Return %</div>
+          <div id="od-best-return" class="font-mono text-sm">--</div>
+        </div>
+        <div>
+          <div class="text-xs opacity-60">Win Rate</div>
+          <div id="od-best-winrate" class="font-mono text-sm">--</div>
+        </div>
+        <div>
+          <div class="text-xs opacity-60">Profit Factor</div>
+          <div id="od-best-pf" class="font-mono text-sm">--</div>
+        </div>
+      </div>
+      <div class="flex gap-2 mt-3">
+        <button type="button" id="od-btn-apply" class="btn btn-primary btn-xs flex-1" disabled>Save as Config</button>
+        <button type="button" id="od-btn-apply-yaml" class="btn btn-ghost btn-xs flex-1" disabled>Save & Write YAML</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="bg-base-200 border border-base-300 rounded-lg">
+    <div class="p-4 border-b border-base-300 flex items-center justify-between gap-3 flex-wrap">
+      <span class="text-sm font-medium">Best Parameters</span>
+      <span class="text-xs opacity-60">These overrides produced the top objective value.</span>
+    </div>
+    <div class="p-4">
+      <div id="od-best-params" class="text-xs font-mono bg-base-300 rounded p-3 max-h-48 overflow-y-auto">No best trial yet.</div>
+    </div>
+  </div>
+
+  <div id="od-live-section" class="hidden">
+    <div class="flex items-center justify-between mb-2">
+      <span class="text-sm font-medium opacity-80">Running Trials</span>
+      <span id="od-live-count" class="badge badge-ghost badge-sm">0 active</span>
+    </div>
+    <div id="od-live-grid" class="grid grid-cols-1 md:grid-cols-2 gap-3"></div>
+    <div id="od-live-empty" class="text-xs opacity-50 py-6 text-center hidden">
+      Waiting for the next trial to start...
+    </div>
+  </div>
+
+  <template id="od-live-card-template">
+    <div class="od-live-card bg-base-200 border border-base-300 rounded-lg" data-trial-index="">
+      <div class="p-3 border-b border-base-300 flex items-center justify-between gap-2 flex-wrap">
+        <div class="flex items-center gap-2">
+          <span class="text-xs font-medium">Trial</span>
+          <span class="od-card-index badge badge-warning badge-xs">--</span>
+        </div>
+        <span class="od-card-bar-time text-[10px] opacity-60 font-mono">--</span>
+      </div>
+      <div class="p-3">
+        <div class="grid grid-cols-4 gap-2 mb-3">
+          <div class="bg-base-300 rounded p-2">
+            <div class="text-[10px] opacity-60">PnL</div>
+            <div class="od-card-pnl text-xs font-mono font-semibold">0.00</div>
+          </div>
+          <div class="bg-base-300 rounded p-2">
+            <div class="text-[10px] opacity-60">Trades</div>
+            <div class="od-card-trades text-xs font-mono font-semibold">0</div>
+          </div>
+          <div class="bg-base-300 rounded p-2">
+            <div class="text-[10px] opacity-60">Iter</div>
+            <div class="od-card-iter text-xs font-mono font-semibold">0</div>
+          </div>
+          <div class="bg-base-300 rounded p-2">
+            <div class="text-[10px] opacity-60">Open</div>
+            <div class="od-card-open text-xs font-mono font-semibold">0</div>
+          </div>
+        </div>
+
+        <progress class="od-card-progress progress progress-primary w-full" value="0" max="100"></progress>
+        <div class="flex items-center justify-between mt-1 text-[10px] opacity-60">
+          <span class="od-card-progress-text">0%</span>
+          <span class="od-card-bars-text">0 / 0 bars</span>
+        </div>
+
+        <div class="text-[10px] font-medium mt-3 mb-1 opacity-60">Latest signals</div>
+        <div class="od-card-signals flex flex-wrap gap-1 mb-2 min-h-[1.25rem]"></div>
+
+        <div class="flex items-center justify-between mb-1 mt-2">
+          <span class="text-[10px] font-medium opacity-60">Recent fills</span>
+          <span class="od-card-trades-badge badge badge-ghost badge-xs">0</span>
+        </div>
+        <div class="overflow-x-auto max-h-40 overflow-y-auto">
+          <table class="table table-xs">
+            <thead class="sticky top-0 bg-base-200 z-10">
+              <tr>
+                <th>#</th>
+                <th>Sym</th>
+                <th>Type</th>
+                <th>Entry</th>
+                <th>Exit</th>
+                <th>P&L</th>
+              </tr>
+            </thead>
+            <tbody class="od-card-trades-body">
+              <tr><td colspan="6" class="text-center opacity-30 py-1">No fills yet</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </template>
+
+  <div class="bg-base-200 border border-base-300 rounded-lg">
+    <div class="p-4 border-b border-base-300 flex items-center justify-between gap-3 flex-wrap">
+      <span class="text-sm font-medium">Trials</span>
+      <div class="flex items-center gap-3 text-xs">
+        <label class="flex items-center gap-1">
+          <span class="opacity-60">Sort by:</span>
+          <select id="od-sort" class="select select-xs">
+            <option value="index">Order</option>
+            <option value="objective" selected>Objective (desc)</option>
+            <option value="pnl">PnL (desc)</option>
+            <option value="winrate">Win Rate (desc)</option>
+            <option value="pf">Profit Factor (desc)</option>
+          </select>
+        </label>
+      </div>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="table table-xs">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Status</th>
+            <th>Objective</th>
+            <th>PnL</th>
+            <th>Return %</th>
+            <th>Trades</th>
+            <th>Win %</th>
+            <th>PF</th>
+            <th>Max Win</th>
+            <th>Max Loss</th>
+            <th>Params</th>
+          </tr>
+        </thead>
+        <tbody id="od-trials-body">
+          <tr><td colspan="11" class="text-center opacity-40 py-6">Loading trials...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="{% static 'js/optimization_detail.js' %}"></script>
+{% endblock %}

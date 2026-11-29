@@ -1,0 +1,385 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Optimize Parameters - Trading Platform{% endblock %}
+
+{# Widescreen users get a wider content cap so the All-Trials table (9 cols)
+   no longer forces horizontal scroll once the sidebar is collapsed. #}
+{% block main_width %}max-w-[1800px]{% endblock %}
+
+{% block extra_head %}
+<style>
+  /* Trials table: keep narrow numeric columns one-line, let the Params
+     column wrap to a sensible max width so the table no longer pushes
+     itself off the page on widescreen. */
+  .opt-trials-table th,
+  .opt-trials-table td {
+    white-space: nowrap;
+  }
+  .opt-trials-table th:last-child,
+  .opt-trials-table td:last-child {
+    white-space: normal;
+    word-break: break-word;
+    max-width: 360px;
+  }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="flex flex-col gap-6">
+
+  <div class="flex items-center justify-between gap-3 flex-wrap">
+    <h1 class="text-lg font-semibold">Optimize Entry & Exit Parameters</h1>
+    <a href="{% url 'optimization_results' %}" class="btn btn-ghost btn-sm">View All Runs</a>
+  </div>
+
+  <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+
+    <div class="lg:col-span-4 xl:col-span-4 2xl:col-span-3 flex flex-col gap-4">
+
+      <div class="bg-base-200 border border-base-300 rounded-lg p-4">
+        <div class="text-sm font-medium mb-3">Run Setup</div>
+
+        <form id="opt-form" class="flex flex-col gap-3">
+
+          <fieldset class="fieldset">
+            <legend class="fieldset-legend text-xs">Symbols</legend>
+            {% include "partials/option_chain_modal.html" with textarea_id="opt-symbols" %}
+            <textarea id="opt-symbols" class="textarea textarea-sm w-full mt-2" rows="4"
+                      placeholder="One symbol per line (PE and/or CE). Use Option chain to pick multiple.">{% for s in symbols %}{{ s }}
+{% endfor %}</textarea>
+            <p class="label text-xs opacity-60">Each trial runs the engine across every listed symbol.</p>
+          </fieldset>
+
+          <div class="grid grid-cols-2 gap-3">
+            <fieldset class="fieldset">
+              <legend class="fieldset-legend text-xs">Start Date</legend>
+              <input type="datetime-local" id="opt-start" class="input input-sm w-full"
+                     value="{{ date_range.start_date|default:'2026-04-15T09:15' }}">
+            </fieldset>
+            <fieldset class="fieldset">
+              <legend class="fieldset-legend text-xs">End Date</legend>
+              <input type="datetime-local" id="opt-end" class="input input-sm w-full"
+                     value="{{ date_range.end_date|default:'2026-04-16T16:15' }}">
+            </fieldset>
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <fieldset class="fieldset">
+              <legend class="fieldset-legend text-xs">Resolution</legend>
+              <select id="opt-resolution" class="select select-sm w-full">
+                {% for val, label in resolutions %}
+                <option value="{{ val }}" {% if val == resolution %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+              </select>
+            </fieldset>
+            <fieldset class="fieldset">
+              <legend class="fieldset-legend text-xs">Config Preset</legend>
+              <select id="opt-config" class="select select-sm w-full">
+                <option value="">Default (YAML)</option>
+                {% for c in configs %}
+                <option value="{{ c.pk }}">{{ c.name }}</option>
+                {% endfor %}
+              </select>
+            </fieldset>
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <fieldset class="fieldset">
+              <legend class="fieldset-legend text-xs">Method</legend>
+              <select id="opt-method" class="select select-sm w-full">
+                <option value="grid">Grid Search</option>
+                <option value="random">Random Search</option>
+              </select>
+            </fieldset>
+            <fieldset class="fieldset">
+              <legend class="fieldset-legend text-xs">Objective</legend>
+              <select id="opt-objective" class="select select-sm w-full">
+                <option value="total_pnl">Total PnL</option>
+                <option value="returns_pct">Return %</option>
+                <option value="net_profit">Net Profit (after charges)</option>
+                <option value="profit_factor">Profit Factor</option>
+                <option value="win_rate">Win Rate</option>
+                <option value="expectancy">Expectancy</option>
+              </select>
+            </fieldset>
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <fieldset class="fieldset">
+              <legend class="fieldset-legend text-xs">Max Trials</legend>
+              <input type="number" id="opt-max-trials" class="input input-sm w-full" min="1" value="40">
+            </fieldset>
+            <fieldset class="fieldset">
+              <legend class="fieldset-legend text-xs">Min Trades</legend>
+              <input type="number" id="opt-min-trades" class="input input-sm w-full" min="0" value="0">
+              <p class="label text-xs opacity-60">Skip trials with fewer trades.</p>
+            </fieldset>
+          </div>
+
+          <fieldset class="fieldset">
+            <legend class="fieldset-legend text-xs">Workers</legend>
+            <input type="number" id="opt-workers" class="input input-sm w-full" min="1" value="1">
+            <p class="label text-xs opacity-60" id="opt-workers-hint">1 worker (sequential)</p>
+          </fieldset>
+
+          <fieldset class="fieldset">
+            <legend class="fieldset-legend text-xs">Run Name (optional)</legend>
+            <input type="text" id="opt-name" class="input input-sm w-full" placeholder="e.g. Sensex weekly tune">
+          </fieldset>
+
+          <button type="button" id="btn-start-opt" class="btn btn-primary btn-sm w-full mt-2">
+            Start Optimization
+          </button>
+        </form>
+      </div>
+
+      <div id="opt-status-panel" class="bg-base-200 border border-base-300 rounded-lg p-4 hidden">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-sm font-medium">Progress</span>
+          <span id="opt-status-badge" class="badge badge-warning badge-xs">pending</span>
+        </div>
+        <progress id="opt-progress-bar" class="progress progress-primary w-full" value="0" max="100"></progress>
+        <div class="flex items-center justify-between mt-1 text-xs opacity-60">
+          <span id="opt-progress-text">0%</span>
+          <span id="opt-trials-text">0 / 0 trials</span>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3 mt-3">
+          <div class="bg-base-300 rounded p-2">
+            <div class="text-xs opacity-60">Current Trial</div>
+            <div id="opt-current-trial" class="font-mono text-sm">--</div>
+          </div>
+          <div class="bg-base-300 rounded p-2">
+            <div class="text-xs opacity-60">Best Objective</div>
+            <div id="opt-best-objective" class="font-mono text-sm">--</div>
+          </div>
+        </div>
+
+        <div id="opt-message" class="text-xs mt-2 opacity-60"></div>
+
+        <div id="opt-controls" class="flex gap-2 mt-3 hidden">
+          <button type="button" id="btn-pause-opt" class="btn btn-ghost btn-xs flex-1">Pause</button>
+          <button type="button" id="btn-resume-opt" class="btn btn-ghost btn-xs flex-1 hidden">Resume</button>
+          <button type="button" id="btn-stop-opt" class="btn btn-error btn-xs flex-1">Stop</button>
+        </div>
+      </div>
+
+      <div id="opt-best-panel" class="bg-base-200 border border-base-300 rounded-lg p-4 hidden">
+        <div class="flex items-center justify-between mb-3">
+          <span class="text-sm font-medium">Best Trial So Far</span>
+          <span id="opt-best-trial-index" class="badge badge-success badge-xs">--</span>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2 mb-3">
+          <div class="bg-base-300 rounded p-2">
+            <div class="text-xs opacity-60">Total PnL</div>
+            <div id="opt-best-pnl" class="font-mono text-sm">--</div>
+          </div>
+          <div class="bg-base-300 rounded p-2">
+            <div class="text-xs opacity-60">Return %</div>
+            <div id="opt-best-return" class="font-mono text-sm">--</div>
+          </div>
+          <div class="bg-base-300 rounded p-2">
+            <div class="text-xs opacity-60">Win Rate</div>
+            <div id="opt-best-winrate" class="font-mono text-sm">--</div>
+          </div>
+          <div class="bg-base-300 rounded p-2">
+            <div class="text-xs opacity-60">Profit Factor</div>
+            <div id="opt-best-pf" class="font-mono text-sm">--</div>
+          </div>
+        </div>
+
+        <div class="text-xs font-medium mb-1 opacity-60">Parameters</div>
+        <div id="opt-best-params" class="text-xs font-mono bg-base-300 rounded p-2 max-h-40 overflow-y-auto">--</div>
+
+        <div class="flex gap-2 mt-3">
+          <button type="button" id="btn-apply-best" class="btn btn-primary btn-xs flex-1" disabled>
+            Save as Config
+          </button>
+          <button type="button" id="btn-apply-yaml" class="btn btn-ghost btn-xs flex-1" disabled>
+            Save & Write YAML
+          </button>
+        </div>
+      </div>
+
+      <div id="opt-error-panel" class="hidden">
+        <div role="alert" class="alert alert-error">
+          <span id="opt-error-text">An error occurred</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="lg:col-span-8 xl:col-span-8 2xl:col-span-9 flex flex-col gap-4">
+
+      <div class="bg-base-200 border border-base-300 rounded-lg p-4">
+        <div class="flex items-center justify-between mb-3 flex-wrap gap-2">
+          <span class="text-sm font-medium">Parameter Space</span>
+          <span class="text-xs opacity-60">Toggle the parameters you want to sweep.</span>
+        </div>
+        <div id="opt-param-catalog"
+             class="flex flex-col gap-3 overflow-y-auto pr-1
+                    max-h-[calc(100vh-260px)] min-h-[320px]">
+          <div class="text-xs opacity-50 py-4 text-center">Loading parameter catalog...</div>
+        </div>
+        <div class="text-xs opacity-60 mt-3" id="opt-combo-count">Combinations: --</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Running Trials: pulled out of the right column so the cards can use
+       full page width and a 3- or 4-column grid on wide displays. -->
+  <div id="opt-live-section" class="hidden">
+    <div class="flex items-center justify-between mb-2">
+      <span class="text-sm font-medium opacity-80">Running Trials</span>
+      <span id="opt-live-count" class="badge badge-ghost badge-sm">0 active</span>
+    </div>
+    <div id="opt-live-grid"
+         class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-3"></div>
+    <div id="opt-live-empty" class="text-xs opacity-50 py-6 text-center hidden">
+      Waiting for the next trial to start...
+    </div>
+  </div>
+
+  <template id="opt-live-card-template">
+    <div class="opt-live-card bg-base-200 border border-base-300 rounded-lg" data-trial-index="">
+      <div class="p-3 border-b border-base-300 flex items-center justify-between gap-2 flex-wrap">
+        <div class="flex items-center gap-2">
+          <span class="text-xs font-medium">Trial</span>
+          <span class="opt-card-index badge badge-warning badge-xs">--</span>
+        </div>
+        <span class="opt-card-bar-time text-[10px] opacity-60 font-mono">--</span>
+      </div>
+      <div class="p-3">
+        <div class="grid grid-cols-4 gap-2 mb-3">
+          <div class="bg-base-300 rounded p-2">
+            <div class="text-[10px] opacity-60">PnL</div>
+            <div class="opt-card-pnl text-xs font-mono font-semibold">0.00</div>
+          </div>
+          <div class="bg-base-300 rounded p-2">
+            <div class="text-[10px] opacity-60">Trades</div>
+            <div class="opt-card-trades text-xs font-mono font-semibold">0</div>
+          </div>
+          <div class="bg-base-300 rounded p-2">
+            <div class="text-[10px] opacity-60">Iter</div>
+            <div class="opt-card-iter text-xs font-mono font-semibold">0</div>
+          </div>
+          <div class="bg-base-300 rounded p-2">
+            <div class="text-[10px] opacity-60">Open</div>
+            <div class="opt-card-open text-xs font-mono font-semibold">0</div>
+          </div>
+        </div>
+
+        <progress class="opt-card-progress progress progress-primary w-full" value="0" max="100"></progress>
+        <div class="flex items-center justify-between mt-1 text-[10px] opacity-60">
+          <span class="opt-card-progress-text">0%</span>
+          <span class="opt-card-bars-text">0 / 0 bars</span>
+        </div>
+
+        <div class="text-[10px] font-medium mt-3 mb-1 opacity-60">Latest signals</div>
+        <div class="opt-card-signals flex flex-wrap gap-1 mb-2 min-h-[1.25rem]"></div>
+
+        <div class="flex items-center justify-between mb-1 mt-2">
+          <span class="text-[10px] font-medium opacity-60">Recent fills</span>
+          <span class="opt-card-trades-badge badge badge-ghost badge-xs">0</span>
+        </div>
+        <div class="overflow-x-auto max-h-40 overflow-y-auto">
+          <table class="table table-xs">
+            <thead class="sticky top-0 bg-base-200 z-10">
+              <tr>
+                <th>#</th>
+                <th>Sym</th>
+                <th>Type</th>
+                <th>Entry</th>
+                <th>Exit</th>
+                <th>P&L</th>
+              </tr>
+            </thead>
+            <tbody class="opt-card-trades-body">
+              <tr><td colspan="6" class="text-center opacity-30 py-1">No fills yet</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </template>
+
+  <!-- All Trials gets full page width, eliminating horizontal scroll on
+       widescreen. Narrow numeric columns stay nowrap; the Params cell is
+       allowed to wrap so it doesn't push everything else off-screen. -->
+  <div id="opt-trials-panel" class="bg-base-200 border border-base-300 rounded-lg hidden">
+    <div class="p-4 border-b border-base-300 flex items-center justify-between gap-3 flex-wrap">
+      <span class="text-sm font-medium">All Trials</span>
+      <a id="opt-detail-link" href="#" class="btn btn-ghost btn-xs hidden">Open Full Detail</a>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="table table-xs opt-trials-table">
+        <thead>
+          <tr>
+            <th class="whitespace-nowrap">#</th>
+            <th class="whitespace-nowrap">Status</th>
+            <th class="whitespace-nowrap">Objective</th>
+            <th class="whitespace-nowrap">PnL</th>
+            <th class="whitespace-nowrap">Return %</th>
+            <th class="whitespace-nowrap">Trades</th>
+            <th class="whitespace-nowrap">Win %</th>
+            <th class="whitespace-nowrap">PF</th>
+            <th>Params</th>
+          </tr>
+        </thead>
+        <tbody id="opt-trials-body">
+          <tr><td colspan="9" class="text-center opacity-40 py-6">No trials yet.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  {% if recent_runs %}
+  <div class="bg-base-200 border border-base-300 rounded-lg">
+    <div class="p-4 border-b border-base-300">
+      <span class="text-sm font-medium">Recent Runs</span>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="table table-xs">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Name</th>
+            <th>Status</th>
+            <th>Method</th>
+            <th>Objective</th>
+            <th>Best</th>
+            <th>Trials</th>
+            <th>Symbols</th>
+            <th>Created</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in recent_runs %}
+          <tr>
+            <td class="font-mono">#{{ r.pk }}</td>
+            <td class="text-xs">{{ r.name|default:'--' }}</td>
+            <td><span class="badge badge-ghost badge-xs">{{ r.status }}</span></td>
+            <td class="text-xs">{{ r.method }}</td>
+            <td class="text-xs">{{ r.objective }}</td>
+            <td class="text-xs font-mono">
+              {% if r.best_metrics_json %}{{ r.best_summary_json.total_pnl|default:'--' }}{% else %}--{% endif %}
+            </td>
+            <td class="text-xs font-mono">{{ r.completed_trials }} / {{ r.total_trials }}</td>
+            <td class="text-xs">{{ r.symbols|length }}</td>
+            <td class="text-xs opacity-60">{{ r.created_at|date:'M d H:i' }}</td>
+            <td><a href="{% url 'optimization_detail' r.pk %}" class="btn btn-ghost btn-xs">Open</a></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="{% static 'js/optimization.js' %}"></script>
+<script src="{% static 'js/option_chain_modal.js' %}"></script>
+{% endblock %}

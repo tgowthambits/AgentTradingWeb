@@ -92,6 +92,7 @@
   </div>
 
   {{ run.symbols|json_script:"bt-symbols-data" }}
+  {{ trades_json|json_script:"bt-initial-trades-data" }}
 
   <div class="bg-base-200 border border-base-300 rounded-lg">
     <div class="flex items-center justify-between p-3 border-b border-base-300 flex-wrap gap-2">
@@ -193,6 +194,51 @@
     <div class="bg-base-200 border border-base-300 rounded-lg p-3">
       <div class="text-xs opacity-50">Losing</div>
       <div id="bt-m-losses" class="font-mono pnl-negative">{% if run.metrics_json %}{{ run.metrics_json.losing_trades }}{% else %}0{% endif %}</div>
+    </div>
+  </div>
+
+  <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
+    <div class="bg-base-200 border border-base-300 rounded-lg">
+      <div class="flex items-center justify-between p-4 border-b border-base-300">
+        <span class="text-sm font-medium">Symbol-wise P&amp;L Breakdown</span>
+      </div>
+      <div class="overflow-x-auto max-h-[320px]">
+        <table class="table table-xs w-full">
+          <thead class="sticky top-0 bg-base-200">
+            <tr>
+              <th>Symbol</th>
+              <th class="text-right">Trades</th>
+              <th class="text-right">Gross P&amp;L</th>
+              <th class="text-right">Charges</th>
+              <th class="text-right">Net P&amp;L</th>
+            </tr>
+          </thead>
+          <tbody id="bt-symbol-pnl-body">
+            <tr id="bt-symbol-pnl-empty"><td colspan="5" class="text-center py-6 opacity-40">Waiting for trades...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="bg-base-200 border border-base-300 rounded-lg">
+      <div class="flex items-center justify-between p-4 border-b border-base-300">
+        <span class="text-sm font-medium">30m Symbol P&amp;L</span>
+      </div>
+      <div class="overflow-x-auto max-h-[320px]">
+        <table class="table table-xs w-full">
+          <thead class="sticky top-0 bg-base-200">
+            <tr>
+              <th>Interval</th>
+              <th>Symbol</th>
+              <th class="text-right">Trades</th>
+              <th class="text-right">Net P&amp;L</th>
+            </tr>
+          </thead>
+          <tbody id="bt-interval-pnl-body">
+            <tr id="bt-interval-pnl-empty"><td colspan="4" class="text-center py-6 opacity-40">Waiting for trades...</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </div>
 

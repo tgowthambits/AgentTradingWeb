@@ -1,6 +1,8 @@
 symbols:
-- BSE:SENSEX2651475400PE
-- BSE:SENSEX2651476400CE
+- BSE:SENSEX2660474000PE
+- BSE:SENSEX2691774300PE
+- BSE:SENSEX2660474000CE
+- BSE:SENSEX2691774300CE
 lot_sizes:
   NSE:NIFTY26APR23900PE: 20
   NSE:NIFTY26APR24300CE: 20
@@ -20,14 +22,28 @@ lot_sizes:
   BSE:SENSEX2651476000PE: 20
   BSE:SENSEX2651476000CE: 20
   BSE:SENSEX2651475400PE: 20
+  BSE:SENSEX2651474400PE: 20
+  BSE:SENSEX2651474900CE: 20
+  BSE:SENSEX2651475100PE: 20
+  BSE:SENSEX2651475100CE: 20
+  BSE:SENSEX2652174700PE: 20
+  BSE:SENSEX2652176100CE: 20
+  BSE:SENSEX2652174900PE: 20
+  BSE:SENSEX2652174800PE: 20
+  BSE:SENSEX2652174800CE: 20
+  BSE:SENSEX2652174700CE: 200
+  BSE:SENSEX2660474000PE: 20
+  BSE:SENSEX2660474000CE: 20
+  BSE:SENSEX2691774300PE: 20
+  BSE:SENSEX2691774300CE: 20
 date_range:
-  start_date: '2026-05-10 18:15:00'
-  end_date: '2026-05-12 16:15:00'
+  start_date: '2026-06-03 21:15:00'
+  end_date: '2026-06-05 16:15:00'
   resolution: 5S
 backtest:
   enabled: false
-  start_date: '2026-05-10'
-  end_date: '2026-05-12'
+  start_date: '2026-06-03'
+  end_date: '2026-06-05'
   initial_capital: 300000.0
   speed: fast
   resolution: 5S
@@ -36,7 +52,7 @@ backtest:
   lookback_bars: 400
 resolution: 5S
 aggregation_strategy: weighted
-min_agreement: 0.7
+min_agreement: 0.5
 indicators:
   rsi:
     enabled: false
@@ -87,6 +103,10 @@ indicators:
     acceleration_period: 3
     momentum_threshold: 0.02
     divergence_lookback: 20
+    params:
+      roc_period: 5
+      velocity_period: 3
+      acceleration_period: 2
   statistical_cointegration:
     enabled: false
     weight: 1.2
@@ -95,6 +115,10 @@ indicators:
     cointegration_window: 100
     hedge_ratio_period: 60
     min_cointegration_pvalue: 0.05
+    params:
+      lookback_period: 30
+      z_score_threshold: 1.5
+      min_cointegration_pvalue: 0.01
   arbitrage_statistical:
     enabled: true
     weight: 1.3
@@ -103,6 +127,11 @@ indicators:
     confidence_level: 0.95
     half_life_period: 20
     min_spread_change: 0.01
+    params:
+      lookback_period: 30
+      std_threshold: 1.5
+      confidence_level: 0.9
+      half_life_period: 10
   hft_order_flow:
     enabled: true
     weight: 1.5
@@ -110,6 +139,11 @@ indicators:
     lookback_period: 20
     cumulative_delta_period: 20
     volume_confirmation_multiplier: 1.5
+    params:
+      ofi_threshold: 0.2
+      lookback_period: 10
+      cumulative_delta_period: 10
+      volume_confirmation_multiplier: 1
   hft_microstructure:
     enabled: false
     weight: 1.2
@@ -121,6 +155,9 @@ indicators:
     min_price_spike: 0.03
     volume_confirmation: true
     trend_confirmation: true
+    params:
+      lookback_period: 10
+      liquidity_threshold: 0.1
   hft_momentum_breakout:
     enabled: true
     weight: 1.5
@@ -129,6 +166,8 @@ indicators:
     acceleration_period: 5
     min_acceleration: 0.001
     false_breakout_filter: true
+    params:
+      volume_spike_multiplier: 1.5
 trading:
   default_quantity: 20
   enable_auto_trading: true
@@ -173,38 +212,28 @@ risk_management:
   capital_percentage_per_trade_backtest: 80.0
   entry_cooldown:
     enabled: true
-    seconds: 120
+    seconds: 30
   stop_loss:
     method: fixed_amount
-    # Sizing target. The stop price is derived as entry ± max_loss_per_trade/qty.
-    # Real fills can slip past this on a gap, in which case the booked loss
-    # is whatever the actual exit gave (no synthetic rewrite anymore).
-    max_loss_per_trade: 2000.0
-    # Optional hard ceiling for the *booked* loss. Together with the line
-    # above this defines the band you're willing to lose:
-    #   - actual loss <= max_loss_per_trade   -> shown as-is (best case).
-    #   - between target and max              -> shown as-is, no rewrite.
-    #   - actual loss >  max_loss_per_trade_max -> exit price + PnL clamped
-    #                                              to exactly the ceiling.
-    # Set to null (or remove) to disable the cap entirely.
+    max_loss_per_trade: 1000
     max_loss_per_trade_max: 3000.0
-    atr_multiplier: 1.5
-    min_stop_pct: 0.8
-    max_stop_pct: 3.0
+    atr_multiplier: 1
+    min_stop_pct: 0.3
+    max_stop_pct: 1.5
     breakeven_enabled: false
     breakeven_trigger_ratio: 1.02
     recovery_window:
       enabled: true
-      observe_seconds: 50
+      observe_seconds: 30
       max_resets: 3
   profit_targets:
     enabled: true
     exit_on_first_target_hit: true
     target_1:
-      ratio: 2.0
+      ratio: 1
       exit_pct: 70.0
     target_2:
-      ratio: 3.0
+      ratio: 2
       exit_pct: 50.0
     target_3:
       ratio: 4.0
@@ -214,9 +243,9 @@ risk_management:
       atr_multiplier: 0.5
       percent_threshold: 1.0
   trailing_stop:
-    enabled: true
-    activation_ratio: 1.05
-    trail_atr_multiplier: 1.5
+    enabled: false
+    activation_ratio: 1
+    trail_atr_multiplier: 0.5
   time_exit:
     enabled: true
     max_hold_minutes: 30
@@ -254,8 +283,8 @@ risk_management:
     min_profit: 500.0
   profit_pullback_exit:
     enabled: true
-    activation_amount: 3000.0
-    pullback_percentage: 80.0
+    activation_amount: 1000
+    pullback_percentage: 40
     min_exit_profit: 2000.0
   candle_closure_exit:
     enabled: false

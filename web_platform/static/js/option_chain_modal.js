@@ -19,8 +19,8 @@
   let strikeInput;
   let selectionEl;
 
-  let selectedCe = null;
-  let selectedPe = null;
+  let selectedCe = new Set();
+  let selectedPe = new Set();
   let lastData = null;
   let activeSymbol = UNDERLYINGS[0].symbol;
   let targetTextareaId = "bt-symbols";
@@ -45,20 +45,69 @@
     return Math.min(100, Math.round((val / max) * 100)) + "%";
   }
 
+  function shortSym(sym) {
+    if (!sym) return "";
+    const parts = sym.split(":");
+    return parts.length > 1 ? parts[parts.length - 1] : sym;
+  }
+
+  function formatSelectionList(set, label) {
+    if (!set.size) return label + ": (none)";
+    const items = Array.from(set).map(shortSym);
+    const preview = items.slice(0, 3).join(", ");
+    const extra = items.length > 3 ? " +" + (items.length - 3) : "";
+    return label + " (" + set.size + "): " + preview + extra;
+  }
+
   function updateSelectionText() {
     if (!selectionEl) return;
     selectionEl.textContent = [
-      selectedPe ? "PE: " + selectedPe : "PE: (click a put column cell)",
-      selectedCe ? "CE: " + selectedCe : "CE: (click a call column cell)",
+      formatSelectionList(selectedPe, "PE"),
+      formatSelectionList(selectedCe, "CE"),
     ].join(" · ");
   }
 
   function pickLeg(side, sym) {
     if (!sym) return;
-    if (side === "ce") selectedCe = sym;
-    else selectedPe = sym;
+    const set = side === "ce" ? selectedCe : selectedPe;
+    if (set.has(sym)) set.delete(sym);
+    else set.add(sym);
     if (lastData) renderTable(lastData);
     else updateSelectionText();
+  }
+
+  function loadSelectionFromTextarea() {
+    selectedCe = new Set();
+    selectedPe = new Set();
+    const ta = document.getElementById(targetTextareaId);
+    if (!ta) return;
+    ta.value
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .forEach((sym) => {
+        if (sym.endsWith("CE")) selectedCe.add(sym);
+        else if (sym.endsWith("PE")) selectedPe.add(sym);
+      });
+  }
+
+  function selectedSymbolsOrdered() {
+    return [...selectedPe, ...selectedCe];
+  }
+
+  function mergeSymbolsIntoTextarea(ta, newSymbols) {
+    const existing = ta.value
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const seen = new Set(existing);
+    for (const sym of newSymbols) {
+      if (!seen.has(sym)) {
+        existing.push(sym);
+        seen.add(sym);
+      }
+    }
+    ta.value = existing.join("\n");
   }
 
   function mkLtpCell(leg, side, rowClsCe, rowClsPe) {
@@ -68,8 +117,8 @@
       "text-right align-top cursor-pointer hover:bg-base-200/80 oc-num text-xs " + rowCls;
     td.dataset.symbol = leg.symbol || "";
     td.dataset.side = side;
-    if (selectedCe && leg.symbol === selectedCe) td.classList.add("oc-cell-sel-ce");
-    if (selectedPe && leg.symbol === selectedPe) td.classList.add("oc-cell-sel-pe");
+    if (selectedCe.has(leg.symbol)) td.classList.add("oc-cell-sel-ce");
+    if (selectedPe.has(leg.symbol)) td.classList.add("oc-cell-sel-pe");
     if (!leg.symbol) {
       td.textContent = "–";
       return td;
@@ -94,8 +143,8 @@
       "text-right align-top cursor-pointer hover:bg-base-200/80 text-xs " + rowCls;
     td.dataset.symbol = leg.symbol || "";
     td.dataset.side = side;
-    if (selectedCe && leg.symbol === selectedCe) td.classList.add("oc-cell-sel-ce");
-    if (selectedPe && leg.symbol === selectedPe) td.classList.add("oc-cell-sel-pe");
+    if (selectedCe.has(leg.symbol)) td.classList.add("oc-cell-sel-ce");
+    if (selectedPe.has(leg.symbol)) td.classList.add("oc-cell-sel-pe");
     if (!leg.symbol) {
       td.textContent = "–";
       return td;
@@ -280,9 +329,8 @@
 
   function openForTextarea(id) {
     targetTextareaId = id || "bt-symbols";
-    selectedCe = null;
-    selectedPe = null;
     lastData = null;
+    loadSelectionFromTextarea();
     dlg.showModal();
     renderIndexTabs();
     loadChain(true);
@@ -311,21 +359,34 @@
     document.getElementById("oc-reload").addEventListener("click", () => loadChain(false));
     expirySel.addEventListener("change", () => loadChain(false));
 
+    const clearBtn = document.getElementById("oc-clear");
+    if (clearBtn) {
+      clearBtn.addEventListener("click", () => {
+        selectedCe = new Set();
+        selectedPe = new Set();
+        if (lastData) renderTable(lastData);
+        else updateSelectionText();
+      });
+    }
+
     document.getElementById("oc-apply").addEventListener("click", () => {
-      if (!selectedCe || !selectedPe) {
-        errEl.textContent = "Select one call cell and one put cell.";
+      const symbols = selectedSymbolsOrdered();
+      if (!symbols.length) {
+        errEl.textContent = "Select at least one put or call cell.";
         errEl.classList.remove("hidden");
         return;
       }
       errEl.classList.add("hidden");
       const ta = document.getElementById(targetTextareaId);
-      if (ta) ta.value = selectedPe + "\n" + selectedCe;
+      if (ta) mergeSymbolsIntoTextarea(ta, symbols);
       dlg.close();
     });
 
     document.getElementById("oc-save-yaml").addEventListener("click", async () => {
-      if (!selectedCe || !selectedPe) {
-        errEl.textContent = "Select one call and one put before saving.";
+      const puts = [...selectedPe];
+      const calls = [...selectedCe];
+      if (!puts.length && !calls.length) {
+        errEl.textContent = "Select at least one put or call before saving.";
         errEl.classList.remove("hidden");
         return;
       }
@@ -339,8 +400,8 @@
             "X-CSRFToken": getCookie("csrftoken"),
           },
           body: JSON.stringify({
-            put_symbol: selectedPe,
-            call_symbol: selectedCe,
+            put_symbols: puts,
+            call_symbols: calls,
             lot_put: lotPe,
             lot_call: lotCe,
           }),
@@ -353,7 +414,7 @@
         }
         errEl.classList.add("hidden");
         const ta = document.getElementById(targetTextareaId);
-        if (ta) ta.value = selectedPe + "\n" + selectedCe;
+        if (ta) mergeSymbolsIntoTextarea(ta, selectedSymbolsOrdered());
         dlg.close();
       } catch (e) {
         errEl.textContent = String(e);

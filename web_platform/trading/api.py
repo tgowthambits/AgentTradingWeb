@@ -1,3 +1,4 @@
+import os
 import re
 import yaml
 from pathlib import Path
@@ -8,7 +9,15 @@ from ninja import NinjaAPI, Schema, File, UploadedFile
 from django.conf import settings
 from django.http import JsonResponse
 
-from .models import TradingConfig, BacktestRun, BacktestTrade, LiveSession, LiveTrade
+from .models import (
+    TradingConfig,
+    BacktestRun,
+    BacktestTrade,
+    LiveSession,
+    LiveTrade,
+    OptimizationRun,
+    OptimizationTrial,  # noqa: F401 -- exposed for schema validation/back-refs
+)
 
 api = NinjaAPI(title="Trading Platform API", version="1.0.0", urls_namespace="trading-api")
 
@@ -88,6 +97,9 @@ class LiveSessionIn(Schema):
     symbols: List[str]
     config_id: Optional[int] = None
     testing_mode: bool = False
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    resolution: Optional[str] = None
 
 
 class LiveSessionOut(Schema):
@@ -123,8 +135,10 @@ class MessageOut(Schema):
 
 
 class TradingSymbolsApplyIn(Schema):
-    put_symbol: str
-    call_symbol: str
+    put_symbol: str = ""
+    call_symbol: str = ""
+    put_symbols: List[str] = []
+    call_symbols: List[str] = []
     lot_put: int = 20
     lot_call: int = 20
 
@@ -168,8 +182,8 @@ def _trading_yaml_write_targets() -> List[Path]:
 
 def _write_symbols_to_trading_yaml(
     path: Path,
-    put: str,
-    call: str,
+    puts: List[str],
+    calls: List[str],
     lot_put: int,
     lot_call: int,
 ) -> None:
@@ -177,12 +191,16 @@ def _write_symbols_to_trading_yaml(
         return
     with open(path, "r", encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
-    data["symbols"] = [put, call]
+    puts = [p.strip() for p in puts if (p or "").strip()]
+    calls = [c.strip() for c in calls if (c or "").strip()]
+    data["symbols"] = puts + calls
     lot_sizes = data.get("lot_sizes")
     if not isinstance(lot_sizes, dict):
         lot_sizes = {}
-    lot_sizes[put] = int(lot_put)
-    lot_sizes[call] = int(lot_call)
+    for put in puts:
+        lot_sizes[put] = int(lot_put)
+    for call in calls:
+        lot_sizes[call] = int(lot_call)
     data["lot_sizes"] = lot_sizes
     with open(path, "w", encoding="utf-8") as f:
         yaml.dump(
@@ -499,12 +517,41 @@ def fyers_live_feed_next(
 @api.post("/trading-config/symbols/", response=dict)
 def persist_trading_symbols(request, payload: TradingSymbolsApplyIn):
     """Write selected put/call symbols into trading YAML (platform + ``trading_system`` when present)."""
-    err = _validate_option_leg(payload.put_symbol, "put")
-    if err:
-        return api.create_response(request, {"ok": False, "error": err}, status=400)
-    err = _validate_option_leg(payload.call_symbol, "call")
-    if err:
-        return api.create_response(request, {"ok": False, "error": err}, status=400)
+    puts = [s.strip() for s in (payload.put_symbols or []) if (s or "").strip()]
+    calls = [s.strip() for s in (payload.call_symbols or []) if (s or "").strip()]
+    if payload.put_symbol.strip():
+        puts.append(payload.put_symbol.strip())
+    if payload.call_symbol.strip():
+        calls.append(payload.call_symbol.strip())
+
+    seen_puts: set[str] = set()
+    unique_puts: List[str] = []
+    for p in puts:
+        if p not in seen_puts:
+            seen_puts.add(p)
+            unique_puts.append(p)
+    seen_calls: set[str] = set()
+    unique_calls: List[str] = []
+    for c in calls:
+        if c not in seen_calls:
+            seen_calls.add(c)
+            unique_calls.append(c)
+
+    if not unique_puts and not unique_calls:
+        return api.create_response(
+            request,
+            {"ok": False, "error": "Select at least one put or call symbol"},
+            status=400,
+        )
+
+    for p in unique_puts:
+        err = _validate_option_leg(p, "put")
+        if err:
+            return api.create_response(request, {"ok": False, "error": err}, status=400)
+    for c in unique_calls:
+        err = _validate_option_leg(c, "call")
+        if err:
+            return api.create_response(request, {"ok": False, "error": err}, status=400)
 
     targets = [p for p in _trading_yaml_write_targets() if p.exists()]
     if not targets:
@@ -514,18 +561,16 @@ def persist_trading_symbols(request, payload: TradingSymbolsApplyIn):
             status=404,
         )
 
-    put = payload.put_symbol.strip()
-    call = payload.call_symbol.strip()
     lot_put = int(payload.lot_put)
     lot_call = int(payload.lot_call)
     written: List[str] = []
     for path in targets:
-        _write_symbols_to_trading_yaml(path, put, call, lot_put, lot_call)
+        _write_symbols_to_trading_yaml(path, unique_puts, unique_calls, lot_put, lot_call)
         written.append(str(path))
 
     return {
         "ok": True,
-        "symbols": [put, call],
+        "symbols": unique_puts + unique_calls,
         "paths": written,
     }
 
@@ -689,6 +734,29 @@ def start_live_session(request, payload: LiveSessionIn):
     live_testing["enabled"] = bool(payload.testing_mode)
     config_snapshot["live_testing"] = live_testing
 
+    # Per-session date window + resolution override from the UI. We mirror
+    # the values into both ``date_range`` (used by the regular live feed)
+    # and ``backtest`` (used by the testing feed path), so the live task
+    # picks them up regardless of which feed mode is active.
+    start_date = (payload.start_date or "").strip()
+    end_date = (payload.end_date or "").strip()
+    resolution = (payload.resolution or "").strip()
+    if start_date or end_date or resolution:
+        date_range = dict(config_snapshot.get("date_range") or {})
+        backtest_cfg = dict(config_snapshot.get("backtest") or {})
+        if start_date:
+            date_range["start_date"] = start_date
+            backtest_cfg["start_date"] = start_date
+        if end_date:
+            date_range["end_date"] = end_date
+            backtest_cfg["end_date"] = end_date
+        if resolution:
+            date_range["resolution"] = resolution
+            backtest_cfg["resolution"] = resolution
+            config_snapshot["resolution"] = resolution
+        config_snapshot["date_range"] = date_range
+        config_snapshot["backtest"] = backtest_cfg
+
     session = LiveSession.objects.create(
         config_id=payload.config_id,
         config_snapshot=config_snapshot,
@@ -772,6 +840,626 @@ def get_live_bars(request, session_id: int, symbol: str):
     from .bar_store import read_bars
     LiveSession.objects.only("pk").get(pk=session_id)
     return {"symbol": symbol, "bars": read_bars(session_id, symbol, kind="live")}
+
+
+# ─── Optimization Endpoints ────────────────────────────────
+
+class ParamRangeIn(Schema):
+    path: str
+    values: Optional[List[Any]] = None
+    min: Optional[float] = None
+    max: Optional[float] = None
+    step: Optional[float] = None
+    type: str = "float"
+
+
+class OptimizationRunIn(Schema):
+    symbols: List[str]
+    start_date: str
+    end_date: str
+    resolution: str = "1"
+    method: str = "grid"
+    objective: str = "total_pnl"
+    max_trials: int = 50
+    min_trades: int = 0
+    worker_count: int = 1
+    parameter_space: List[ParamRangeIn]
+    config_id: Optional[int] = None
+    config_override: Optional[dict] = None
+    name: Optional[str] = ""
+
+
+class OptimizationRunOut(Schema):
+    id: int
+    name: str
+    status: str
+    method: str
+    objective: str
+    symbols: list
+    start_date: str
+    end_date: str
+    resolution: str
+    max_trials: int
+    min_trades: int
+    worker_count: int
+    parameter_space: list
+    total_trials: int
+    completed_trials: int
+    progress_pct: float
+    best_trial_index: Optional[int] = None
+    best_params_json: Optional[dict] = None
+    best_metrics_json: Optional[dict] = None
+    best_summary_json: Optional[dict] = None
+    # Auto-enabled indicators (if any) lifted out of the run's
+    # ``config_snapshot['__opt_meta__']`` so the UI can surface a notice
+    # without having to ship the full snapshot.
+    auto_enabled_indicators: Optional[List[str]] = None
+    error_message: str = ""
+    created_at: datetime
+    completed_at: Optional[datetime] = None
+
+    @staticmethod
+    def resolve_auto_enabled_indicators(obj):
+        try:
+            meta = ((obj.config_snapshot or {}).get("__opt_meta__") or {})
+            names = meta.get("auto_enabled_indicators") or []
+            return list(names) if names else None
+        except Exception:  # noqa: BLE001
+            return None
+
+
+class OptimizationTrialOut(Schema):
+    id: int
+    index: int
+    params_json: dict
+    summary_json: Optional[dict] = None
+    metrics_json: Optional[dict] = None
+    objective_value: Optional[float] = None
+    total_trades: int
+    total_pnl: float
+    returns_pct: float
+    win_rate: float
+    profit_factor: float
+    expectancy: float
+    max_win: float
+    max_loss: float
+    status: str
+    error_message: str
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+
+
+class OptimizationDetailOut(Schema):
+    run: OptimizationRunOut
+    trials: List[OptimizationTrialOut]
+
+
+class OptimizationApplyIn(Schema):
+    name: Optional[str] = None
+    write_yaml: bool = False
+    activate: bool = False
+
+
+def _load_yaml_config() -> Dict[str, Any]:
+    trading_path = settings.TRADING_CONFIG_PATH
+    if trading_path.exists():
+        with open(trading_path, "r", encoding="utf-8") as f:
+            return yaml.safe_load(f) or {}
+    return {}
+
+
+@api.get("/optimization/cpu-info/")
+def optimization_cpu_info(request):
+    """Available cores for the worker-count slider.
+
+    ``recommended`` leaves one core free for the OS / Celery dispatcher so
+    the host stays responsive during a long sweep; ``max`` allows
+    oversubscription up to 2× cores for I/O-bound trials.
+    """
+    cpu = os.cpu_count() or 1
+    return {
+        "cpu_count": cpu,
+        "recommended": max(1, cpu - 1),
+        "max": max(1, cpu * 2),
+    }
+
+
+@api.get("/optimization/parameter-catalog/")
+def optimization_parameter_catalog(request):
+    """Curated list of common entry/exit parameters with sensible defaults.
+
+    Indicator-scoped groups are tagged with ``group_enabled`` reflecting the
+    current ``enabled`` flag in ``indicators_config.yaml`` so the UI can warn
+    when a sweep targets a disabled indicator (it will be auto-enabled at run
+    time, see ``_maybe_build_indicator_yaml`` in ``trading/tasks.py``).
+    """
+    groups = [
+        {
+            "group": "Signal Aggregation",
+            "items": [
+                {"path": "min_agreement", "label": "Min agreement", "type": "float",
+                 "default_min": 0.5, "default_max": 0.9, "default_step": 0.1},
+            ],
+        },
+        {
+            "group": "Entry Cooldown",
+            "items": [
+                {"path": "risk_management.entry_cooldown.seconds", "label": "Cooldown (s)", "type": "int",
+                 "default_min": 30, "default_max": 240, "default_step": 30},
+            ],
+        },
+        {
+            "group": "Stop Loss",
+            "items": [
+                {"path": "risk_management.stop_loss.max_loss_per_trade", "label": "Max loss / trade", "type": "float",
+                 "default_min": 1000, "default_max": 3000, "default_step": 500},
+                {"path": "risk_management.stop_loss.atr_multiplier", "label": "ATR multiplier", "type": "float",
+                 "default_min": 1.0, "default_max": 2.5, "default_step": 0.25},
+                {"path": "risk_management.stop_loss.min_stop_pct", "label": "Min stop %", "type": "float",
+                 "default_min": 0.3, "default_max": 1.5, "default_step": 0.2},
+                {"path": "risk_management.stop_loss.max_stop_pct", "label": "Max stop %", "type": "float",
+                 "default_min": 1.5, "default_max": 4.0, "default_step": 0.5},
+            ],
+        },
+        {
+            "group": "Profit Targets",
+            "items": [
+                {"path": "risk_management.profit_targets.target_1.ratio", "label": "Target 1 R:R", "type": "float",
+                 "default_min": 1.0, "default_max": 3.0, "default_step": 0.5},
+                {"path": "risk_management.profit_targets.target_2.ratio", "label": "Target 2 R:R", "type": "float",
+                 "default_min": 2.0, "default_max": 5.0, "default_step": 0.5},
+                {"path": "risk_management.profit_targets.target_3.ratio", "label": "Target 3 R:R", "type": "float",
+                 "default_min": 3.0, "default_max": 7.0, "default_step": 1.0},
+                {"path": "risk_management.profit_targets.target_1.exit_pct", "label": "Target 1 exit %", "type": "float",
+                 "default_min": 30, "default_max": 80, "default_step": 10},
+            ],
+        },
+        {
+            "group": "Trailing Stop",
+            "items": [
+                {"path": "risk_management.trailing_stop.activation_ratio", "label": "Activation R:R", "type": "float",
+                 "default_min": 1.0, "default_max": 2.0, "default_step": 0.25},
+                {"path": "risk_management.trailing_stop.trail_atr_multiplier", "label": "Trail ATR mult.", "type": "float",
+                 "default_min": 0.5, "default_max": 2.5, "default_step": 0.5},
+            ],
+        },
+        {
+            "group": "Time Exit",
+            "items": [
+                {"path": "risk_management.time_exit.max_hold_minutes", "label": "Max hold (min)", "type": "int",
+                 "default_min": 10, "default_max": 60, "default_step": 10},
+            ],
+        },
+        {
+            "group": "Profit Pullback Exit",
+            "items": [
+                {"path": "risk_management.profit_pullback_exit.activation_amount", "label": "Activation amount", "type": "float",
+                 "default_min": 1000, "default_max": 5000, "default_step": 1000},
+                {"path": "risk_management.profit_pullback_exit.pullback_percentage", "label": "Pullback %", "type": "float",
+                 "default_min": 40, "default_max": 90, "default_step": 10},
+                {"path": "risk_management.profit_pullback_exit.min_exit_profit", "label": "Min exit profit", "type": "float",
+                 "default_min": 1000, "default_max": 4000, "default_step": 500},
+            ],
+        },
+        {
+            "group": "Profit Reversal Protection",
+            "items": [
+                {"path": "risk_management.profit_reversal_protection.min_profit", "label": "Min profit", "type": "float",
+                 "default_min": 2000, "default_max": 8000, "default_step": 1000},
+                {"path": "risk_management.profit_reversal_protection.reversal_threshold", "label": "Reversal %", "type": "float",
+                 "default_min": 5, "default_max": 20, "default_step": 5},
+                {"path": "risk_management.profit_reversal_protection.atr_multiplier", "label": "ATR multiplier", "type": "float",
+                 "default_min": 0.5, "default_max": 2.0, "default_step": 0.5},
+            ],
+        },
+        {
+            "group": "Daily Limits",
+            "items": [
+                {"path": "risk_management.daily_limits.max_trades_per_day", "label": "Max trades / day", "type": "int",
+                 "default_min": 5, "default_max": 30, "default_step": 5},
+                {"path": "risk_management.daily_limits.max_loss_amount", "label": "Max loss / day", "type": "float",
+                 "default_min": 2000, "default_max": 10000, "default_step": 2000},
+            ],
+        },
+        # ── Indicators ───────────────────────────────────────────
+        # Weights sweep covers the indicators that the engine consumes for
+        # signal aggregation. Keep these in their own group so the user can
+        # tune ensemble influence without having to dig through 8 collapsed
+        # blocks below.
+        {
+            "group": "Indicator Weights",
+            "items": [
+                {"path": "indicators.statistical_mean_reversion.weight", "label": "Stat Mean Reversion weight", "type": "float",
+                 "default_min": 0.5, "default_max": 2.5, "default_step": 0.5},
+                {"path": "indicators.statistical_momentum.weight", "label": "Stat Momentum weight", "type": "float",
+                 "default_min": 0.5, "default_max": 2.5, "default_step": 0.5},
+                {"path": "indicators.arbitrage_statistical.weight", "label": "Stat Arbitrage weight", "type": "float",
+                 "default_min": 0.5, "default_max": 2.5, "default_step": 0.5},
+                {"path": "indicators.hft_order_flow.weight", "label": "HFT Order Flow weight", "type": "float",
+                 "default_min": 0.5, "default_max": 2.5, "default_step": 0.5},
+                {"path": "indicators.hft_momentum_breakout.weight", "label": "HFT Momentum Breakout weight", "type": "float",
+                 "default_min": 0.5, "default_max": 2.5, "default_step": 0.5},
+                {"path": "indicators.rsi.weight", "label": "RSI weight", "type": "float",
+                 "default_min": 0.5, "default_max": 2.5, "default_step": 0.5},
+                {"path": "indicators.ma_crossover.weight", "label": "MA Crossover weight", "type": "float",
+                 "default_min": 0.5, "default_max": 2.5, "default_step": 0.5},
+                {"path": "indicators.macd.weight", "label": "MACD weight", "type": "float",
+                 "default_min": 0.5, "default_max": 2.5, "default_step": 0.5},
+                {"path": "indicators.bollinger_bands.weight", "label": "Bollinger Bands weight", "type": "float",
+                 "default_min": 0.5, "default_max": 2.5, "default_step": 0.5},
+                {"path": "indicators.super_regression.weight", "label": "Super Regression weight", "type": "float",
+                 "default_min": 0.5, "default_max": 2.5, "default_step": 0.5},
+                {"path": "indicators.statistical_cointegration.weight", "label": "Stat Cointegration weight", "type": "float",
+                 "default_min": 0.5, "default_max": 2.5, "default_step": 0.5},
+                {"path": "indicators.hft_microstructure.weight", "label": "HFT Microstructure weight", "type": "float",
+                 "default_min": 0.5, "default_max": 2.5, "default_step": 0.5},
+            ],
+        },
+        # Indicator parameters live under `indicators.<name>.params.<key>`
+        # because the engine's IndicatorLoader reads `indicators_config.yaml`
+        # whose schema nests tunables under `params:`. The trial task writes
+        # a per-trial copy of that YAML with these overrides applied before
+        # passing the path to `load_indicators_from_config_paths`.
+        {
+            "group": "RSI",
+            "items": [
+                {"path": "indicators.rsi.params.period", "label": "Period", "type": "int",
+                 "default_min": 7, "default_max": 21, "default_step": 2},
+                {"path": "indicators.rsi.params.oversold", "label": "Oversold", "type": "int",
+                 "default_min": 20, "default_max": 35, "default_step": 5},
+                {"path": "indicators.rsi.params.overbought", "label": "Overbought", "type": "int",
+                 "default_min": 65, "default_max": 80, "default_step": 5},
+            ],
+        },
+        {
+            "group": "MA Crossover",
+            "items": [
+                {"path": "indicators.ma_crossover.params.fast_period", "label": "Fast period", "type": "int",
+                 "default_min": 10, "default_max": 60, "default_step": 10},
+                {"path": "indicators.ma_crossover.params.slow_period", "label": "Slow period", "type": "int",
+                 "default_min": 100, "default_max": 250, "default_step": 25},
+            ],
+        },
+        {
+            "group": "MACD",
+            "items": [
+                {"path": "indicators.macd.params.fast_period", "label": "Fast period", "type": "int",
+                 "default_min": 8, "default_max": 16, "default_step": 2},
+                {"path": "indicators.macd.params.slow_period", "label": "Slow period", "type": "int",
+                 "default_min": 20, "default_max": 32, "default_step": 2},
+                {"path": "indicators.macd.params.signal_period", "label": "Signal period", "type": "int",
+                 "default_min": 7, "default_max": 12, "default_step": 1},
+            ],
+        },
+        {
+            "group": "Bollinger Bands",
+            "items": [
+                {"path": "indicators.bollinger_bands.params.period", "label": "Period", "type": "int",
+                 "default_min": 14, "default_max": 30, "default_step": 2},
+                {"path": "indicators.bollinger_bands.params.std_dev", "label": "Std dev", "type": "float",
+                 "default_min": 1.5, "default_max": 3.0, "default_step": 0.5},
+            ],
+        },
+        {
+            "group": "Super Regression",
+            "items": [
+                {"path": "indicators.super_regression.params.len", "label": "Length", "type": "int",
+                 "default_min": 10, "default_max": 40, "default_step": 5},
+                {"path": "indicators.super_regression.params.mult", "label": "Multiplier", "type": "float",
+                 "default_min": 1.0, "default_max": 3.0, "default_step": 0.5},
+            ],
+        },
+        {
+            "group": "Stat Mean Reversion",
+            "items": [
+                {"path": "indicators.statistical_mean_reversion.params.lookback_period", "label": "Lookback", "type": "int",
+                 "default_min": 10, "default_max": 40, "default_step": 5},
+                {"path": "indicators.statistical_mean_reversion.params.z_score_threshold", "label": "Z-score threshold", "type": "float",
+                 "default_min": 1.5, "default_max": 3.0, "default_step": 0.5},
+                {"path": "indicators.statistical_mean_reversion.params.bollinger_period", "label": "Bollinger period", "type": "int",
+                 "default_min": 14, "default_max": 30, "default_step": 2},
+                {"path": "indicators.statistical_mean_reversion.params.bollinger_std", "label": "Bollinger std", "type": "float",
+                 "default_min": 1.5, "default_max": 3.0, "default_step": 0.5},
+                {"path": "indicators.statistical_mean_reversion.params.squeeze_threshold", "label": "Squeeze threshold", "type": "float",
+                 "default_min": 0.05, "default_max": 0.25, "default_step": 0.05},
+            ],
+        },
+        {
+            "group": "Stat Momentum",
+            "items": [
+                {"path": "indicators.statistical_momentum.params.roc_period", "label": "ROC period", "type": "int",
+                 "default_min": 5, "default_max": 20, "default_step": 5},
+                {"path": "indicators.statistical_momentum.params.velocity_period", "label": "Velocity period", "type": "int",
+                 "default_min": 3, "default_max": 10, "default_step": 1},
+                {"path": "indicators.statistical_momentum.params.acceleration_period", "label": "Acceleration period", "type": "int",
+                 "default_min": 2, "default_max": 6, "default_step": 1},
+                {"path": "indicators.statistical_momentum.params.momentum_threshold", "label": "Momentum threshold", "type": "float",
+                 "default_min": 0.01, "default_max": 0.05, "default_step": 0.01},
+                {"path": "indicators.statistical_momentum.params.divergence_lookback", "label": "Divergence lookback", "type": "int",
+                 "default_min": 10, "default_max": 40, "default_step": 5},
+            ],
+        },
+        {
+            "group": "Stat Cointegration",
+            "items": [
+                {"path": "indicators.statistical_cointegration.params.lookback_period", "label": "Lookback", "type": "int",
+                 "default_min": 30, "default_max": 120, "default_step": 30},
+                {"path": "indicators.statistical_cointegration.params.z_score_threshold", "label": "Z-score threshold", "type": "float",
+                 "default_min": 1.5, "default_max": 3.0, "default_step": 0.5},
+                {"path": "indicators.statistical_cointegration.params.cointegration_window", "label": "Cointegration window", "type": "int",
+                 "default_min": 60, "default_max": 200, "default_step": 40},
+                {"path": "indicators.statistical_cointegration.params.hedge_ratio_period", "label": "Hedge ratio period", "type": "int",
+                 "default_min": 30, "default_max": 120, "default_step": 30},
+                {"path": "indicators.statistical_cointegration.params.min_cointegration_pvalue", "label": "Min p-value", "type": "float",
+                 "default_min": 0.01, "default_max": 0.1, "default_step": 0.02},
+            ],
+        },
+        {
+            "group": "Stat Arbitrage",
+            "items": [
+                {"path": "indicators.arbitrage_statistical.params.lookback_period", "label": "Lookback", "type": "int",
+                 "default_min": 30, "default_max": 120, "default_step": 30},
+                {"path": "indicators.arbitrage_statistical.params.std_threshold", "label": "Std threshold", "type": "float",
+                 "default_min": 1.5, "default_max": 3.0, "default_step": 0.5},
+                {"path": "indicators.arbitrage_statistical.params.confidence_level", "label": "Confidence level", "type": "float",
+                 "default_min": 0.9, "default_max": 0.99, "default_step": 0.03},
+                {"path": "indicators.arbitrage_statistical.params.half_life_period", "label": "Half-life period", "type": "int",
+                 "default_min": 10, "default_max": 40, "default_step": 5},
+                {"path": "indicators.arbitrage_statistical.params.min_spread_change", "label": "Min spread change", "type": "float",
+                 "default_min": 0.005, "default_max": 0.05, "default_step": 0.005},
+            ],
+        },
+        {
+            "group": "HFT Order Flow",
+            "items": [
+                {"path": "indicators.hft_order_flow.params.ofi_threshold", "label": "OFI threshold", "type": "float",
+                 "default_min": 0.2, "default_max": 0.5, "default_step": 0.05},
+                {"path": "indicators.hft_order_flow.params.lookback_period", "label": "Lookback", "type": "int",
+                 "default_min": 10, "default_max": 40, "default_step": 5},
+                {"path": "indicators.hft_order_flow.params.cumulative_delta_period", "label": "Cum. delta period", "type": "int",
+                 "default_min": 10, "default_max": 40, "default_step": 5},
+                {"path": "indicators.hft_order_flow.params.volume_confirmation_multiplier", "label": "Vol. confirmation mult.", "type": "float",
+                 "default_min": 1.0, "default_max": 2.5, "default_step": 0.25},
+            ],
+        },
+        {
+            "group": "HFT Microstructure",
+            "items": [
+                {"path": "indicators.hft_microstructure.params.lookback_period", "label": "Lookback", "type": "int",
+                 "default_min": 10, "default_max": 40, "default_step": 5},
+                {"path": "indicators.hft_microstructure.params.liquidity_threshold", "label": "Liquidity threshold", "type": "float",
+                 "default_min": 0.1, "default_max": 0.4, "default_step": 0.05},
+                {"path": "indicators.hft_microstructure.params.price_impact_period", "label": "Price impact period", "type": "int",
+                 "default_min": 5, "default_max": 20, "default_step": 5},
+                {"path": "indicators.hft_microstructure.params.reversal_threshold", "label": "Reversal threshold", "type": "float",
+                 "default_min": 0.01, "default_max": 0.05, "default_step": 0.01},
+                {"path": "indicators.hft_microstructure.params.min_price_drop", "label": "Min price drop", "type": "float",
+                 "default_min": 0.01, "default_max": 0.05, "default_step": 0.01},
+                {"path": "indicators.hft_microstructure.params.min_price_spike", "label": "Min price spike", "type": "float",
+                 "default_min": 0.01, "default_max": 0.05, "default_step": 0.01},
+            ],
+        },
+        {
+            "group": "HFT Momentum Breakout",
+            "items": [
+                {"path": "indicators.hft_momentum_breakout.params.volume_spike_multiplier", "label": "Vol. spike mult.", "type": "float",
+                 "default_min": 1.5, "default_max": 3.5, "default_step": 0.5},
+                {"path": "indicators.hft_momentum_breakout.params.lookback_period", "label": "Lookback", "type": "int",
+                 "default_min": 10, "default_max": 40, "default_step": 5},
+                {"path": "indicators.hft_momentum_breakout.params.acceleration_period", "label": "Acceleration period", "type": "int",
+                 "default_min": 3, "default_max": 10, "default_step": 1},
+                {"path": "indicators.hft_momentum_breakout.params.min_acceleration", "label": "Min acceleration", "type": "float",
+                 "default_min": 0.0005, "default_max": 0.003, "default_step": 0.0005},
+            ],
+        },
+    ]
+
+    # Load current enabled flags from indicators_config.yaml once, then tag
+    # any group whose items target a single indicator with that flag.
+    enabled_map: dict = {}
+    try:
+        indicators_path = settings.INDICATORS_CONFIG_PATH
+        if indicators_path.exists():
+            with open(indicators_path, "r", encoding="utf-8") as f:
+                ind_cfg = yaml.safe_load(f) or {}
+            for name, data in (ind_cfg.get("indicators") or {}).items():
+                enabled_map[name] = bool((data or {}).get("enabled", False))
+    except Exception:  # noqa: BLE001
+        enabled_map = {}
+
+    for group in groups:
+        names_in_group = set()
+        for item in group.get("items", []):
+            p = item.get("path", "") or ""
+            if p.startswith("indicators."):
+                parts = p.split(".")
+                if len(parts) >= 2 and parts[1]:
+                    names_in_group.add(parts[1])
+        # Per-indicator group: a single indicator's tunables. Mark with the
+        # YAML flag so the UI can render an "enabled / disabled" badge.
+        if len(names_in_group) == 1:
+            name = next(iter(names_in_group))
+            group["indicator_name"] = name
+            group["group_enabled"] = enabled_map.get(name, False)
+        # Multi-indicator group (e.g. "Indicator Weights"): no single flag
+        # applies. Surface a per-item enabled flag so the UI can colour each
+        # row individually.
+        elif len(names_in_group) > 1:
+            group["indicator_group"] = True
+            for item in group.get("items", []):
+                p = item.get("path", "") or ""
+                if p.startswith("indicators."):
+                    parts = p.split(".")
+                    if len(parts) >= 2 and parts[1]:
+                        item["indicator_name"] = parts[1]
+                        item["indicator_enabled"] = enabled_map.get(parts[1], False)
+
+    return groups
+
+
+@api.post("/optimization/runs/", response=OptimizationRunOut)
+def start_optimization(request, payload: OptimizationRunIn):
+    config_snapshot: Dict[str, Any] = {}
+    if payload.config_id:
+        try:
+            tc = TradingConfig.objects.get(pk=payload.config_id)
+            config_snapshot = dict(tc.config_json or {})
+        except TradingConfig.DoesNotExist:
+            pass
+    if not config_snapshot:
+        config_snapshot = _load_yaml_config()
+    if payload.config_override:
+        config_snapshot.update(payload.config_override)
+
+    if not config_snapshot:
+        return api.create_response(
+            request,
+            {"message": "No trading config available to seed the optimization."},
+            status=400,
+        )
+
+    param_space = [p.dict() for p in (payload.parameter_space or [])]
+    if not param_space:
+        return api.create_response(
+            request, {"message": "parameter_space cannot be empty"}, status=400,
+        )
+
+    cpu_max = max(1, (os.cpu_count() or 1) * 2)
+    worker_count = max(1, min(int(payload.worker_count or 1), cpu_max))
+
+    run = OptimizationRun.objects.create(
+        name=(payload.name or "").strip(),
+        config_id=payload.config_id,
+        config_snapshot=config_snapshot,
+        symbols=payload.symbols,
+        start_date=payload.start_date,
+        end_date=payload.end_date,
+        resolution=payload.resolution,
+        method=payload.method,
+        objective=payload.objective,
+        max_trials=int(payload.max_trials or 50),
+        min_trades=int(payload.min_trades or 0),
+        worker_count=worker_count,
+        parameter_space=param_space,
+        status="pending",
+        control="run",
+    )
+
+    from .tasks import run_optimization_task
+    task = run_optimization_task.delay(run.id)
+    if task and task.id:
+        run.celery_task_id = task.id
+        run.save(update_fields=["celery_task_id"])
+
+    run.refresh_from_db()
+    return run
+
+
+@api.get("/optimization/runs/", response=List[OptimizationRunOut])
+def list_optimization_runs(request):
+    return list(OptimizationRun.objects.all())
+
+
+@api.get("/optimization/runs/{run_id}/", response=OptimizationDetailOut)
+def get_optimization_detail(request, run_id: int):
+    run = OptimizationRun.objects.get(pk=run_id)
+    trials = list(run.trials.all())
+    return {"run": run, "trials": trials}
+
+
+@api.get("/optimization/runs/{run_id}/status/")
+def get_optimization_status(request, run_id: int):
+    """Polling fallback: returns enough state for the UI without trials."""
+    run = OptimizationRun.objects.get(pk=run_id)
+    return {
+        "id": run.id,
+        "status": run.status,
+        "completed_trials": run.completed_trials,
+        "total_trials": run.total_trials,
+        "progress_pct": run.progress_pct,
+        "best_trial_index": run.best_trial_index,
+        "best_params": run.best_params_json,
+        "best_metrics": run.best_metrics_json,
+        "best_summary": run.best_summary_json,
+        "error_message": run.error_message,
+    }
+
+
+def _set_optimization_control(run_id: int, control: str) -> OptimizationRun:
+    run = OptimizationRun.objects.get(pk=run_id)
+    run.control = control
+    run.save(update_fields=["control"])
+    return run
+
+
+@api.post("/optimization/runs/{run_id}/pause/", response=OptimizationRunOut)
+def pause_optimization(request, run_id: int):
+    return _set_optimization_control(run_id, "pause")
+
+
+@api.post("/optimization/runs/{run_id}/resume/", response=OptimizationRunOut)
+def resume_optimization(request, run_id: int):
+    return _set_optimization_control(run_id, "run")
+
+
+@api.post("/optimization/runs/{run_id}/stop/", response=OptimizationRunOut)
+def stop_optimization(request, run_id: int):
+    run = _set_optimization_control(run_id, "stop")
+    if run.celery_task_id:
+        try:
+            from web_platform.celery import app as celery_app
+            celery_app.control.revoke(run.celery_task_id, terminate=False)
+        except Exception:  # noqa: BLE001
+            pass
+    return run
+
+
+@api.delete("/optimization/runs/{run_id}/", response=MessageOut)
+def delete_optimization_run(request, run_id: int):
+    OptimizationRun.objects.filter(pk=run_id).delete()
+    return {"message": "Deleted"}
+
+
+@api.post("/optimization/runs/{run_id}/apply/", response=ConfigOut)
+def apply_optimization_best(request, run_id: int, payload: OptimizationApplyIn):
+    """Materialize the best-trial parameters as a new ``TradingConfig`` row.
+
+    Optionally writes the same overrides back into ``trading_config.yaml`` so
+    that subsequent backtests / live sessions started from "default (YAML)"
+    pick up the tuned values automatically.
+    """
+    run = OptimizationRun.objects.get(pk=run_id)
+    if not run.best_params_json:
+        return api.create_response(
+            request, {"message": "No best trial yet; cannot apply."}, status=400,
+        )
+
+    from .tasks import _build_trial_config
+    base = dict(run.config_snapshot or {}) or _load_yaml_config()
+    merged = _build_trial_config(base, run.best_params_json)
+    merged.setdefault("backtest", {})["enabled"] = False
+
+    name = (payload.name or "").strip() or f"Optimized #{run.pk}"
+    if payload.activate:
+        TradingConfig.objects.filter(is_active=True).update(is_active=False)
+    cfg = TradingConfig.objects.create(
+        name=name, config_json=merged, is_active=bool(payload.activate),
+    )
+
+    if payload.write_yaml:
+        trading_path = settings.TRADING_CONFIG_PATH
+        if trading_path.exists():
+            with open(trading_path, "r", encoding="utf-8") as f:
+                current = yaml.safe_load(f) or {}
+            merged_yaml = _build_trial_config(current, run.best_params_json)
+            merged_yaml.setdefault("backtest", {})["enabled"] = False
+            with open(trading_path, "w", encoding="utf-8") as f:
+                yaml.dump(
+                    merged_yaml, f, default_flow_style=False, sort_keys=False,
+                    allow_unicode=True, width=120,
+                )
+
+    return cfg
 
 
 # ─── Indicators Endpoint ───────────────────────────────────

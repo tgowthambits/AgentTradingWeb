@@ -168,6 +168,31 @@
         </li>
 
         <li class="menu-title sidebar-title text-xs uppercase tracking-wider opacity-50 pt-3">
+          <span class="sidebar-title-text">Optimization</span>
+        </li>
+        <li>
+          <a href="{% url 'optimization' %}"
+             title="Optimize Parameters"
+             class="{% if request.resolver_match.url_name == 'optimization' %}menu-active{% endif %}">
+            <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19v-6a2 2 0 012-2h2a2 2 0 012 2v6m-6 0h6m-9 0H3v-2a4 4 0 014-4h.01M21 19h-2v-2a4 4 0 00-3-3.87M16 3.13a4 4 0 010 7.75M8 7a4 4 0 11-8 0 4 4 0 018 0z"/>
+            </svg>
+            <span class="sidebar-label truncate">Optimize Parameters</span>
+          </a>
+        </li>
+        <li>
+          <a href="{% url 'optimization_results' %}"
+             title="Optimization Results"
+             class="{% if request.resolver_match.url_name == 'optimization_results' or request.resolver_match.url_name == 'optimization_detail' %}menu-active{% endif %}">
+            <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 3.055A9.001 9.001 0 1020.945 13H11V3.055z"/>
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.488 9H15V3.512A9.025 9.025 0 0120.488 9z"/>
+            </svg>
+            <span class="sidebar-label truncate">Optimization Results</span>
+          </a>
+        </li>
+
+        <li class="menu-title sidebar-title text-xs uppercase tracking-wider opacity-50 pt-3">
           <span class="sidebar-title-text">Trading</span>
         </li>
         <li>

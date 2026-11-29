@@ -29,6 +29,8 @@
   const tradesBody = el("ls-trades-body");
   const tradesEmpty = el("ls-trades-empty");
   const tradeCountEl = el("ls-trade-count");
+  const symbolPnlBody = el("ls-symbol-pnl-body");
+  const intervalPnlBody = el("ls-interval-pnl-body");
   const openBody = el("ls-open-body");
   const openCountEl = el("ls-open-count");
   const logBox = el("ls-log");
@@ -52,6 +54,7 @@
   let pollTimer = null;
   let minLevel = LEVEL_ORDER[logLevelSel.value] || LEVEL_ORDER.INFO;
   let logWasClearedOnce = false;
+  const tradeStore = new Map();
 
   logLevelSel.addEventListener("change", () => {
     minLevel = LEVEL_ORDER[logLevelSel.value] || LEVEL_ORDER.INFO;
@@ -69,6 +72,23 @@
     const cls = n >= 0 ? "pnl-positive" : "pnl-negative";
     const sign = n >= 0 ? "+" : "";
     return `<span class="${cls}">${sign}${n.toFixed(2)}</span>`;
+  }
+
+  function tradeStoreKey(t) {
+    if (t && t.order_id !== undefined && t.order_id !== null) return `oid-${t.order_id}`;
+    return [
+      t?.symbol || "NA",
+      t?.entry_time || "",
+      t?.exit_time || "",
+      t?.entry_price ?? 0,
+      t?.exit_price ?? 0,
+      t?.quantity ?? 0,
+    ].join("|");
+  }
+
+  function num(v) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
   }
 
   function setStatus(status) {
@@ -187,6 +207,12 @@
     timeZone: IST_TZ, day: "2-digit", month: "short",
     hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
   });
+  const istIntervalDate = new Intl.DateTimeFormat("en-GB", {
+    timeZone: IST_TZ, day: "2-digit", month: "short",
+  });
+  const istIntervalTime = new Intl.DateTimeFormat("en-GB", {
+    timeZone: IST_TZ, hour: "2-digit", minute: "2-digit", hour12: false,
+  });
 
   function tickFormatterIST(time, tickMarkType) {
     const d = new Date(Number(time) * 1000);
@@ -200,6 +226,104 @@
 
   function crosshairFormatterIST(time) {
     return `${istDateTime.format(new Date(Number(time) * 1000))} IST`;
+  }
+
+  function format30MinInterval(bucketSec) {
+    const start = new Date(bucketSec * 1000);
+    const end = new Date((bucketSec + 1800) * 1000);
+    return `${istIntervalDate.format(start)} ${istIntervalTime.format(start)}-${istIntervalTime.format(end)} IST`;
+  }
+
+  function syncTradeStore(rows) {
+    if (!Array.isArray(rows)) return;
+    for (const t of rows) {
+      tradeStore.set(tradeStoreKey(t), t);
+    }
+  }
+
+  function loadInitialTrades() {
+    const node = document.getElementById("ls-initial-trades-data");
+    if (!node) return;
+    try {
+      const rows = JSON.parse(node.textContent);
+      syncTradeStore(rows);
+      renderBreakdowns();
+    } catch (_) { /* ignore malformed seed data */ }
+  }
+
+  function renderBreakdowns() {
+    if (!symbolPnlBody || !intervalPnlBody) return;
+
+    const bySymbol = new Map();
+    const byIntervalSymbol = new Map();
+
+    for (const t of tradeStore.values()) {
+      const symbol = t.symbol || "--";
+      const gross = num(t.pnl);
+      const charges = num(t.total_charges);
+      const net = t.net_profit !== undefined && t.net_profit !== null
+        ? num(t.net_profit)
+        : (gross - charges);
+
+      let symRow = bySymbol.get(symbol);
+      if (!symRow) {
+        symRow = { symbol, trades: 0, gross: 0, charges: 0, net: 0 };
+        bySymbol.set(symbol, symRow);
+      }
+      symRow.trades += 1;
+      symRow.gross += gross;
+      symRow.charges += charges;
+      symRow.net += net;
+
+      const ts = tsFromIso(t.exit_time || t.entry_time);
+      if (ts === null) continue;
+      const bucket = Math.floor(ts / 1800) * 1800;
+      const intervalKey = `${bucket}|${symbol}`;
+      let intervalRow = byIntervalSymbol.get(intervalKey);
+      if (!intervalRow) {
+        intervalRow = { bucket, symbol, trades: 0, net: 0 };
+        byIntervalSymbol.set(intervalKey, intervalRow);
+      }
+      intervalRow.trades += 1;
+      intervalRow.net += net;
+    }
+
+    const symbolRows = Array.from(bySymbol.values()).sort((a, b) => b.net - a.net);
+    if (!symbolRows.length) {
+      symbolPnlBody.innerHTML = '<tr id="ls-symbol-pnl-empty"><td colspan="5" class="text-center py-6 opacity-40">Waiting for trades...</td></tr>';
+    } else {
+      symbolPnlBody.innerHTML = symbolRows.map((row) => {
+        const grossClass = row.gross >= 0 ? "pnl-positive" : "pnl-negative";
+        const netClass = row.net >= 0 ? "pnl-positive" : "pnl-negative";
+        return `
+        <tr>
+          <td class="text-xs">${row.symbol}</td>
+          <td class="text-right font-mono">${row.trades}</td>
+          <td class="text-right font-mono ${grossClass}">${row.gross >= 0 ? "+" : ""}${row.gross.toFixed(2)}</td>
+          <td class="text-right font-mono">${row.charges.toFixed(2)}</td>
+          <td class="text-right font-mono ${netClass}">${row.net >= 0 ? "+" : ""}${row.net.toFixed(2)}</td>
+        </tr>`;
+      }).join("");
+    }
+
+    const intervalRows = Array.from(byIntervalSymbol.values()).sort((a, b) => {
+      if (a.bucket !== b.bucket) return b.bucket - a.bucket;
+      return b.net - a.net;
+    });
+    if (!intervalRows.length) {
+      intervalPnlBody.innerHTML = '<tr id="ls-interval-pnl-empty"><td colspan="4" class="text-center py-6 opacity-40">Waiting for trades...</td></tr>';
+    } else {
+      intervalPnlBody.innerHTML = intervalRows.map((row) => {
+        const cls = row.net >= 0 ? "pnl-positive" : "pnl-negative";
+        return `
+        <tr>
+          <td class="text-xs whitespace-nowrap">${format30MinInterval(row.bucket)}</td>
+          <td class="text-xs">${row.symbol}</td>
+          <td class="text-right font-mono">${row.trades}</td>
+          <td class="text-right font-mono ${cls}">${row.net >= 0 ? "+" : ""}${row.net.toFixed(2)}</td>
+        </tr>`;
+      }).join("");
+    }
   }
 
   function chartOptions() {
@@ -745,6 +869,9 @@
   }
 
   function appendTrades(rows) {
+    if (!Array.isArray(rows) || !rows.length) return;
+    syncTradeStore(rows);
+
     if (tradesEmpty) {
       tradesEmpty.remove();
     }
@@ -753,7 +880,7 @@
         .map(tr => tr.dataset.orderId)
     );
     for (const t of rows) {
-      const id = String(t.order_id);
+      const id = String(t.order_id ?? tradeStoreKey(t));
       if (existing.has(id)) continue;
       existing.add(id);
       const pnlCls = t.pnl >= 0 ? "pnl-positive" : "pnl-negative";
@@ -788,6 +915,7 @@
       tradesBody.appendChild(tr);
     }
     tradeCountEl.textContent = tradesBody.querySelectorAll("tr[data-order-id]").length;
+    renderBreakdowns();
   }
 
   // ─── Log panel ──────────────────────────────────────────
@@ -900,10 +1028,14 @@
       if (!resp.ok) return;
       const data = await resp.json();
       applySession(data.session);
-      if (data.trades && data.trades.length) {
-        appendTrades(data.trades);
-        addTradeMarkers(data.trades);
-        syncRecoveryFromTrades(data.trades);
+      if (Array.isArray(data.trades)) {
+        syncTradeStore(data.trades);
+        renderBreakdowns();
+        if (data.trades.length) {
+          appendTrades(data.trades);
+          addTradeMarkers(data.trades);
+          syncRecoveryFromTrades(data.trades);
+        }
       }
     } catch (_) { /* ignore */ }
   }
@@ -919,6 +1051,7 @@
   // ─── Init ───────────────────────────────────────────────
   setStatus(initialStatus);
   setLayout(currentLayout);
+  loadInitialTrades();
   refreshFromApi();
   connectWS();
   if (ACTIVE.has(initialStatus)) startPolling();

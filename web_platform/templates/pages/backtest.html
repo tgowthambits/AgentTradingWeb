@@ -22,7 +22,7 @@
           <fieldset class="fieldset">
             <legend class="fieldset-legend text-xs">Symbols</legend>
             {% include "partials/option_chain_modal.html" with textarea_id="bt-symbols" %}
-            <textarea id="bt-symbols" class="textarea textarea-sm w-full mt-2" rows="3" placeholder="Put symbol first, then call (one per line), or use Option chain">{% for s in symbols %}{{ s }}
+            <textarea id="bt-symbols" class="textarea textarea-sm w-full mt-2" rows="4" placeholder="One symbol per line (PE and/or CE). Use Option chain to pick multiple.">{% for s in symbols %}{{ s }}
 {% endfor %}</textarea>
           </fieldset>
 
